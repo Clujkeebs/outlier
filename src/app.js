@@ -1,25 +1,57 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   TIERS, MISS, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, COMBO_FROM, PROMPTS, matchAnswer, scoreRounds, tierOf, shareText,
-  encodeChallenge, decodeChallenge, rareExamples, localDate, dayNumber, dailySeed, speedBonus, normalize,
+  encodeChallenge, decodeChallenge, rareExamples, setWordCheck, localDate, dayNumber, dailySeed, speedBonus, normalize,
 } from './game.js';
 import { pickPrompts, countAllPrompts } from './prompts.js';
+import { dictionary } from './words.js';
 import { load, save as persist } from './store.js';
 import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, currentStreak, rankFor, MAX_LEVEL } from './unlocks.js';
 import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
 import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
-import { VERSION, checkForUpdate, runUpdate } from './update.js';
+import { VERSION, autoUpdate, updateCommand } from './update.js';
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
 
 const { accent, second, dim, col, B, R, frame, paint, box, center, padEnd, padStart, cut, gradient, PALETTES, rgb } = ui;
 let S = load();
-let latest = null; // newer version on GitHub, if any
+let updateNote = null; // { installed } or { available } from the background update
 const saveNow = () => persist(S);
 const W = () => ui.WIDTH();
 const today = () => localDate();
+
+// ---------------------------------------------------------------- wildcards
+const WILD_TIER = 1;
+function logClaim(prompt, answer) {
+  try {
+    const dir = process.env.OUTLIER_HOME || path.join(os.homedir(), '.outlier');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'claims.txt'), `${prompt.prompt}\t${answer}\n`);
+  } catch {}
+}
+
+// ---------------------------------------------------------------- fresh questions
+// Picks a seed whose questions you have not seen lately. Prompts stay a pure function of the
+// seed, so challenge codes still replay the exact same questions for a friend.
+function freshSeed(kind = 'cats', count = ROUNDS) {
+  const seen = new Set(S.recent || []);
+  let best = null; let bestSeen = Infinity;
+  for (let k = 0; k < 60 && bestSeen > 0; k++) {
+    const seed = crypto.randomInt(2 ** 31);
+    const n = pickPrompts(seed, count, kind).filter((p) => p.base != null && seen.has(p.base)).length;
+    if (n < bestSeen) { best = seed; bestSeen = n; }
+  }
+  return best;
+}
+function markSeen(prompts) {
+  const keep = Math.max(20, Math.floor(PROMPTS.length * 0.7));
+  S.recent = [...(S.recent || []).filter((b) => !prompts.some((p) => p.base === b)), ...prompts.filter((p) => p.base != null).map((p) => p.base)].slice(-keep);
+}
 
 // ---------------------------------------------------------------- look & feel helpers
 function shipOf(id = S.equipped.ship) {
@@ -67,7 +99,8 @@ function header() {
     '',
     center(statusLine()),
   ];
-  if (latest) lines.push(center(rgb([120, 255, 160]) + B + `✚ update v${latest} available — choose "Update" in the menu` + R));
+  if (updateNote?.installed) lines.push(center(rgb([120, 255, 160]) + B + `✚ updated to v${updateNote.installed} — restart outlier to play it` + R));
+  else if (updateNote?.available) lines.push(center(rgb([255, 210, 90]) + `✚ v${updateNote.available} is out — run: outlier update` + R));
   lines.push('');
   return lines;
 }
@@ -179,16 +212,27 @@ function scannerHint(prompt, used) {
 async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = false, rule = 'mix' }) {
   const tiers = []; const answers = []; const times = []; const fresh = [];
   let score = 0;
+  let wildUsed = false;
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
     const combo = comboCount(tiers);
     const scanned = new Set();
+    let pendingWild = null;
     const res = await ui.timedInput({
       deadline: Date.now() + seconds * 1000,
       render: (state) => roundScreen({ label, prompt, i, total: prompts.length, score, combo, state, seconds, powerups, rule }),
       validate: (text) => {
         const hit = matchAnswer(prompt, text);
-        if (!hit) return { ok: false, msg: `"${text}" is not on the board` };
+        if (!hit) {
+          // Wildcard: our lists can't hold every answer. Press enter twice to play an unlisted one.
+          const clean = normalize(text);
+          if (!wildUsed && rule !== 'elite' && /^[a-z][a-z ]{2,}$/.test(clean)) {
+            if (pendingWild === clean) { wildUsed = true; logClaim(prompt, clean); return { ok: true, tier: WILD_TIER, display: clean, wild: true }; }
+            pendingWild = clean;
+            return { ok: false, msg: `"${text}" isn't on our list · enter again to play it as a WILDCARD (+${TIERS[WILD_TIER].points}, once per game)` };
+          }
+          return { ok: false, msg: `"${text}" is not on the board` + (wildUsed ? ' · wildcard already used' : '') };
+        }
         if (rule === 'elite' && hit.tier < 3) return { ok: false, msg: `"${hit.display}" is ${TIERS[hit.tier].name} — too common here, go rarer` };
         return { ok: true, ...hit };
       },
@@ -210,6 +254,7 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     let tier = res.result ? res.result.tier : -1;
     tiers.push(tier);
     answers.push(res.result ? res.result.display : null);
+    const typed = res.result?.wild ? '__wild' : res.result?.corrected ? res.text : null;
     times.push(res.result ? res.ms : null);
     const isNew = res.result ? discover(S, prompt, res.result.display) : false;
     fresh.push(isNew);
@@ -218,14 +263,14 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     score += pts.total;
     const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
     const sc = await launch(tier, top, pts.total);
-    paint([...top, ...frame(sc.render()), ...revealLines(prompt, tier, answers[i], pts, isNew)]);
+    paint([...top, ...frame(sc.render()), ...revealLines(prompt, tier, answers[i], pts, isNew, typed)]);
     await ui.anyKey(10000);
     if (rule === 'sudden' && tier < 0) { prompts = prompts.slice(0, i + 1); break; }
   }
   return { tiers, answers, times, fresh, score, prompts };
 }
 
-function revealLines(prompt, tier, display, pts, isNew) {
+function revealLines(prompt, tier, display, pts, isNew, typed = null) {
   const total = prompt.tiers.reduce((n, t) => n + t.filter((a) => a.core !== false).length, 0);
   const parts = [];
   if (pts.combo) parts.push(gradient(`combo +${pts.combo}`, PALETTES.fire));
@@ -240,7 +285,8 @@ function revealLines(prompt, tier, display, pts, isNew) {
     tier < 0
       ? col(MISS.color, B + 'SCRUBBED' + R) + dim(' · the clock ran out')
       : B + second(display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(B + `+${pts.total}` + R) + (parts.length ? dim('  (') + parts.join(dim(', ')) + dim(')') : '')
-        + (isNew ? '  ' + gradient(' NEW! ', PALETTES.rare) + dim(' added to codex') : ''),
+        + (isNew ? '  ' + gradient(' NEW! ', PALETTES.rare) + dim(' added to codex') : '')
+        + (typed === '__wild' ? '  ' + col(214, B + 'WILDCARD' + R) + dim(' · sent to your claims list') : typed ? dim(`  · autocorrected from "${cut(typed, 20)}"`) : ''),
     nearMiss || dim(`${total.toLocaleString()} answers on the board · rare ones: `) + col(201, ex.join(', ')),
     '',
     dim('press any key'),
@@ -260,6 +306,7 @@ async function results({ label, run, mode, date, seed, extraLines = [], recordOp
   const prevBest = S.best;
   const lvlBefore = levelFor(S.xp);
   const xpBefore = S.xp;
+  markSeen(run.prompts);
   const rec = recordGame(S, { mode, date, tiers: run.tiers, answers: run.answers, score: run.score, ...recordOpts });
   const dust = stardustFor(run.score, run.tiers) + (mode === 'daily' ? 25 : 0);
   S.stardust += dust;
@@ -353,7 +400,7 @@ async function daily() {
 }
 
 async function unlimited(seedIn = null, challenge = null) {
-  const seed = seedIn ?? crypto.randomInt(2 ** 31);
+  const seed = seedIn ?? freshSeed();
   const label = challenge ? `vs ${challenge.name}` : 'Unlimited';
   const run = await playRounds({ label, prompts: pickPrompts(seed), powerups: !challenge });
   if (!run) return;
@@ -365,6 +412,142 @@ async function unlimited(seedIn = null, challenge = null) {
     extraLines = ['', verdict + dim(`  ·  you ${run.score} vs ${challenge.name} ${challenge.score}`)];
   }
   await results({ label, run, mode: challenge ? 'challenge' : 'unlimited', seed, extraLines, recordOpts: { won } });
+}
+
+
+// ---------------------------------------------------------------- rapid fire
+// One category, 45 seconds, name as many as you can. Every answer scores its rarity.
+const RAPID_SECONDS = 45;
+async function rapidFire() {
+  const seed = freshSeed('cats', 1);
+  const prompt = pickPrompts(seed, 1, 'cats')[0];
+  markSeen([prompt]);
+  const got = []; // { display, tier }
+  const have = new Set();
+  let score = 0;
+  let streak = 0;
+  const res = await ui.timedInput({
+    deadline: Date.now() + RAPID_SECONDS * 1000,
+    render: (state) => {
+      const w = W();
+      const frac = Math.max(0, state.left / (RAPID_SECONDS * 1000));
+      const lit = Math.round(frac * (w - 14));
+      const fuseColor = ui.mix([230, 40, 40], [60, 230, 120], frac);
+      const cols3 = [];
+      const shown = got.slice(-18);
+      for (let k = 0; k < shown.length; k += 3) cols3.push(shown.slice(k, k + 3).map((a) => padEnd(col(TIERS[a.tier].color, cut(a.display, 20)), 24)).join(''));
+      return frame([
+        '',
+        padEnd(gradient('RAPID FIRE', PALETTES.fire, Date.now() / 2000), w - 20) + padStart(accent(B + `${score} pts` + R), 20),
+        gradient('─'.repeat(w), PALETTES.fire, Date.now() / 4000),
+        '',
+        ...box([B + prompt.prompt + R + dim('  · as many as you can')], w),
+        '',
+        rgb(fuseColor) + '⏱ ' + '━'.repeat(lit) + R + dim('┄'.repeat(Math.max(0, w - 14 - lit))) + ' ' + rgb(fuseColor) + B + (state.left / 1000).toFixed(1) + 's' + R,
+        '',
+        accent('❯ ') + B + state.buf + R + accent('▌'),
+        state.msg ? (state.good ? rgb([120, 255, 160]) + '✓ ' + state.msg + R : col(196, '✗ ' + state.msg)) : '',
+        streak >= 3 ? gradient(`🔥 ${streak} in a row · +${streak * 2} each`, PALETTES.fire) : dim('3 in a row starts a hot streak'),
+        '',
+        dim(`${got.length} answers`) + (got.length > 18 ? dim(` (showing last 18)`) : ''),
+        ...cols3,
+        '',
+        dim('enter submit · esc quit'),
+      ]);
+    },
+    validate: (text) => {
+      const hit = matchAnswer(prompt, text);
+      if (!hit) { streak = 0; return { ok: false, msg: `"${text}" is not on the board` }; }
+      if (have.has(hit.display)) return { ok: false, msg: `already got ${hit.display}` };
+      have.add(hit.display);
+      streak += 1;
+      const pts = TIERS[hit.tier].points + (streak >= 3 ? streak * 2 : 0);
+      score += pts;
+      got.push(hit);
+      discover(S, prompt, hit.display);
+      return { keep: true, msg: `${hit.display} · ${TIERS[hit.tier].name} +${pts}` };
+    },
+  });
+  if (res.quit && !got.length) return;
+  const prev = S.rapidBest || 0;
+  S.rapidBest = Math.max(prev, score);
+  const tiers = got.map((a) => a.tier);
+  recordGame(S, { mode: 'rapid', tiers: tiers.slice(0, 7), answers: got.map((a) => a.display), score: Math.round(score / 3) });
+  S.stardust += Math.round(score / 15);
+  saveNow();
+  const counts = TIERS.map((t, k) => tiers.filter((x) => x === k).length);
+  paint([...header(), ...frame([
+    gradient('RAPID FIRE · TIME', PALETTES.fire) + dim('  ·  ' + prompt.prompt),
+    '',
+    `${B}${got.length}${R} answers   ` + gradient(`${score} pts`, PALETTES.gold) + (score > prev && prev > 0 ? '  ' + gradient(' NEW BEST ', PALETTES.gold) : dim(`   best ${S.rapidBest}`)),
+    TIERS.map((t, k) => col(t.color, `${t.short} ${counts[k]}`)).join(dim('  ')),
+    '',
+    dim('missed rare ones: ') + col(201, rareExamples(prompt, 5).filter((x) => !have.has(x)).join(', ')),
+    '',
+    stardust(S.stardust) + dim(`  (+${Math.round(score / 15)})`),
+    '',
+    dim('press any key'),
+  ])]);
+  await ui.anyKey();
+}
+
+// ---------------------------------------------------------------- survival
+// Endless questions with 3 lives. The clock shrinks each round; a Scrubbed round costs a life.
+async function survival() {
+  let lives = 3; let round = 0; let score = 0; const tiers = [];
+  const used = new Set();
+  for (;;) {
+    let prompt;
+    for (let k = 0; k < 20; k++) { prompt = pickPrompts(crypto.randomInt(2 ** 31), 1, round >= 8 ? 'letters' : 'cats')[0]; if (!used.has(prompt.base)) break; }
+    used.add(prompt.base);
+    const seconds = Math.max(8, 25 - round);
+    const res = await ui.timedInput({
+      deadline: Date.now() + seconds * 1000,
+      render: (state) => roundScreen({ label: `Survival · ${col(196, '♥'.repeat(lives)) + dim('♡'.repeat(3 - lives))}`, prompt, i: round, total: '∞', score, combo: comboCount(tiers), state, seconds }),
+      validate: (text) => { const hit = matchAnswer(prompt, text); return hit ? { ok: true, ...hit } : { ok: false, msg: `"${text}" is not on the board` }; },
+    });
+    if (res.quit) break;
+    const tier = res.result ? res.result.tier : -1;
+    tiers.push(tier);
+    const pts = scoreRounds(tiers, tiers.map(() => null))[round].total + round * 2;
+    score += tier < 0 ? 0 : pts;
+    if (res.result) discover(S, prompt, res.result.display);
+    if (tier < 0) lives -= 1;
+    const top = frame(['', gradient('SURVIVAL', PALETTES.fire) + dim(`  ·  round ${round + 1}  ·  `) + col(196, '♥'.repeat(Math.max(0, lives))) + dim('♡'.repeat(3 - Math.max(0, lives))), dim(cut(prompt.prompt, W())), '']);
+    const sc = await launch(tier, top, tier < 0 ? null : pts);
+    paint([...top, ...frame(sc.render()), ...frame([
+      tier < 0 ? col(196, B + 'SCRUBBED · -1 life' + R) : B + second(res.result.display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(`+${pts}`) + dim(round ? `  (survival +${round * 2})` : ''),
+      dim(`next clock: ${Math.max(8, 25 - round - 1)}s`) + (round + 1 === 8 ? col(214, '  · letters unlocked: it gets harder') : ''),
+      dim('press any key'),
+    ])]);
+    await ui.anyKey(6000);
+    round += 1;
+    if (lives <= 0) break;
+  }
+  if (!round) return;
+  const prev = S.survivalBest || 0;
+  S.survivalBest = Math.max(prev, round);
+  recordGame(S, { mode: 'survival', tiers: tiers.slice(-7), answers: [], score: Math.round(score / 3) });
+  S.stardust += round * 4;
+  saveNow();
+  paint([...header(), ...frame([
+    gradient('SURVIVAL · GAME OVER', PALETTES.fire),
+    '',
+    `you lasted ${B}${round}${R} rounds   ` + gradient(`${score} pts`, PALETTES.gold) + (round > prev && prev > 0 ? '  ' + gradient(' NEW BEST ', PALETTES.gold) : dim(`   best ${S.survivalBest} rounds`)),
+    tiers.map((t) => col(tierOf(t).color, '█')).join(''),
+    '',
+    stardust(S.stardust) + dim(`  (+${round * 4})`),
+    '',
+    dim('press any key'),
+  ])]);
+  await ui.anyKey();
+}
+
+async function wordLab() {
+  const seed = crypto.randomInt(2 ** 31);
+  const run = await playRounds({ label: 'Word Lab', prompts: pickPrompts(seed, ROUNDS, 'words'), powerups: true });
+  if (!run) return;
+  await results({ label: 'Word Lab', run, mode: 'wordlab', seed: null });
 }
 
 async function challengeMenu(codeArg) {
@@ -436,7 +619,7 @@ async function playMission(i) {
     accent('press enter to launch') + dim(' · esc back'),
   ])]);
   for (;;) { const { k } = await ui.nextKey(); if (k.name === 'escape') return; if (k.name === 'return' || k.name === 'enter') break; }
-  const kind = rule === 'words' ? 'words' : rule === 'cats' ? 'cats' : 'mix';
+  const kind = rule === 'letters' ? 'letters' : 'cats';
   const run = await playRounds({ label: `Mission ${m.code}`, prompts: pickPrompts(m.seed, MISSION_ROUNDS, kind), seconds: m.sector.seconds, powerups: true, rule });
   if (!run) return;
   const got = starsFor(m, run.score);
@@ -572,7 +755,8 @@ async function party() {
     if (!names.some((x) => x.toLowerCase() === n.toLowerCase())) names.push(n);
     if (names.length >= 8) break;
   }
-  const prompts = pickPrompts(crypto.randomInt(2 ** 31));
+  const prompts = pickPrompts(freshSeed());
+  markSeen(prompts);
   const players = names.map((name) => ({ name, tiers: [], answers: [], times: [], points: [], score: 0 }));
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
@@ -858,7 +1042,7 @@ export async function main(argv) {
 
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return printHelp();
   if (cmd === 'version' || cmd === '--version' || cmd === '-v') return console.log(VERSION);
-  if (cmd === 'update') { const v = await checkForUpdate(S, { force: true }); saveNow(); if (!v) { console.log(`Outlier ${VERSION} is the newest version.`); return; } process.exitCode = runUpdate(); return; }
+  if (cmd === 'update') { process.exitCode = await updateCommand(); return; }
   if (cmd === 'count') {
     const c = countAllPrompts();
     console.log(`${c.total.toLocaleString()} prompts: ${c.categories} categories, ${c.letters} letter variants, ${c.wordTotal.toLocaleString()} word puzzles`);
@@ -881,15 +1065,17 @@ export async function main(argv) {
     process.exitCode = 1;
     return;
   }
+  setWordCheck((w) => { const e = dictionary().byWord.get(w); return !!e && e.level <= 50; });
+  setTimeout(() => dictionary(), 50); // warm the word list while the menu shows
   refreshUnlocks(S);
   todaysQuests(S, today());
   ui.setTheme(S.equipped.theme);
-  checkForUpdate(S).then((v) => { latest = v; saveNow(); });
+  autoUpdate(S).then((u) => { updateNote = u; }).catch(() => {});
   ui.startInput();
   ui.clear();
   await ensureName(nameArg);
 
-  const direct = { daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
+  const direct = { rapid: rapidFire, survival, wordlab: wordLab, daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
   if (direct[cmd]) await direct[cmd]();
 
   let start = 0;
@@ -901,6 +1087,9 @@ export async function main(argv) {
       { label: 'Daily Launch', hint: dailyDone ? `#${dayNumber(d)} · ${dailyDone.score} pts · done` : `#${dayNumber(d)} · same prompts for everyone · +25 ✦`, value: daily },
       { label: 'Campaign', hint: `★ ${totalStars(S)}/${TOTAL_MISSIONS * 3} · ${TOTAL_MISSIONS} missions, 6 sectors`, value: campaign },
       { label: 'Unlimited', hint: 'endless launches · power-ups on', value: () => unlimited() },
+      { label: 'Rapid Fire', hint: `45s, one category, name everything · best ${S.rapidBest || 0}`, value: rapidFire },
+      { label: 'Survival', hint: `endless, 3 lives, clock shrinks · best ${S.survivalBest || 0} rounds`, value: survival },
+      { label: 'Word Lab', hint: 'optional spelling puzzles · 109k of them', value: wordLab },
       { label: 'Party', hint: 'friends on one keyboard', value: party },
       { label: 'Host online room', hint: 'friends join from their terminal', value: hostRoom },
       { label: 'Join online room', hint: S.lastJoin ? `last: ${S.lastJoin}` : 'enter a host address', value: () => joinRoom() },
@@ -911,15 +1100,11 @@ export async function main(argv) {
       { label: 'Codex', hint: 'every answer you\'ve discovered', value: codex },
       { label: 'Flight log', hint: 'your stats', value: stats },
       { label: 'How to play', value: howTo },
-      ...(latest ? [{ label: `Update to v${latest}`, hint: 'installs the newest version, keeps your progress', value: 'update' }] : []),
       { label: 'Quit', value: null },
     ];
     const pick = await ui.select(header, items, { start, animate: 120 });
     if (!pick || !pick.value) break;
     start = items.indexOf(pick);
-    if (pick.value === 'update') {
-      ui.quit(0, '', () => { process.exitCode = runUpdate(); });
-    }
     await pick.value();
   }
   ui.quit(0, dim('see you in orbit. ') + accent('outlier') + dim(' · daily resets at midnight'));

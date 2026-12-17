@@ -2,10 +2,10 @@
 import { hash } from './game.js';
 
 export const SECTORS = [
-  { name: 'Low Earth Orbit', rule: 'mix',    seconds: 25, color: [120, 200, 255], desc: 'A mix of categories and word puzzles.' },
-  { name: 'Lunar Belt',      rule: 'words',  seconds: 22, color: [220, 220, 200], desc: 'Word puzzles only.' },
+  { name: 'Low Earth Orbit', rule: 'cats',   seconds: 25, color: [120, 200, 255], desc: 'Warm-up: classic "Name a ___" questions.' },
+  { name: 'Lunar Belt',      rule: 'letters', seconds: 22, color: [220, 220, 200], desc: 'Every question comes with a starting letter.' },
   { name: 'Red Frontier',    rule: 'noPad',  seconds: 20, color: [255, 110, 80],  desc: 'Launchpad answers score nothing. Think past the obvious.' },
-  { name: 'Ring World',      rule: 'cats',   seconds: 18, color: [240, 170, 80],  desc: 'Categories only, with a shorter clock.' },
+  { name: 'Ring World',      rule: 'blitz',  seconds: 12, color: [240, 170, 80],  desc: 'Blitz: 12 seconds a question. Type fast.' },
   { name: 'The Deep',        rule: 'sudden', seconds: 16, color: [90, 110, 255],  desc: 'Sudden death: one Scrubbed round ends the mission.' },
   { name: 'Outlier Nebula',  rule: 'elite',  seconds: 15, color: [255, 90, 230],  desc: 'Only The Moon or higher is accepted. Common answers bounce.' },
 ];

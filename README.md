@@ -23,58 +23,77 @@ Every launch is 7 prompts, 25 seconds each. Type any correct answer. The **rarer
 
 Wrong answers cost nothing, so keep guessing until the clock runs out. Land The Moon or higher on consecutive rounds for combo bonuses.
 
-## Play
+## Install
 
-Needs Node.js 18+. No other dependencies.
+**No Node or npm needed.** One line, and it updates itself after that.
 
+macOS / Linux:
 ```sh
-npx github:Clujkeebs/outlier          # play instantly
-npm install -g github:Clujkeebs/outlier && outlier   # or install the `outlier` command
+curl -fsSL https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.sh | sh
 ```
 
-From a clone: `npm start`.
+Windows (PowerShell):
+```powershell
+irm https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1 | iex
+```
+
+Then type `outlier`. If Node 18+ is missing, the installer puts a private copy in `~/.outlier/node`; nothing else on your system changes.
+
+Already have Node? `npx github:Clujkeebs/outlier` plays instantly, or `npm install -g github:Clujkeebs/outlier` installs the command.
+
+**Updates:** every launch checks GitHub and installs a newer version in the background (installer and npm installs); restart to play it. `outlier update` forces it. Your progress in `~/.outlier` is always kept.
 
 ## Modes
 
-- **Daily Launch**: the same 7 prompts for everyone, resets at midnight. Keep a streak and compare share grids:
+- **Daily Launch**: the same 7 questions for everyone, resets at midnight. Keep a streak and compare share grids:
   ```
   OUTLIER Daily #1 · 285 pts
   ⬜🟦🟩⬛🟧🟪⬜
   ```
-- **Unlimited**: endless random launches.
+- **Campaign**: 60 missions across 6 sectors, each with its own rule (starting letters, blitz clock, sudden death, The-Moon-or-better only). Up to 3 stars each.
+- **Unlimited**: endless launches with power-ups (Tab scanner hints a rare answer, Ctrl-O adds 10 seconds). Never repeats questions you've seen lately.
+- **Rapid Fire**: one category, 45 seconds, name as many as you can. Every answer scores its rarity; hot streaks add more.
+- **Survival**: endless questions, 3 lives, the clock shrinks every round.
+- **Word Lab**: optional spelling puzzles ("a word that starts with CO and ends with TY"), 109k of them.
 - **Party**: 2–8 friends on one keyboard. Answers stay secret until the reveal, and an answer nobody else gave earns **+15**.
 - **Online rooms**: one friend hosts, everyone else joins from their own terminal:
   ```sh
   outlier host                    # shows the address to share
   outlier join 192.168.1.20       # friends on the same wifi
   ```
-  For play over the internet, expose the host's port (default 7777) with [Tailscale](https://tailscale.com), `ngrok tcp 7777`, or a router port-forward. To keep a room server running all the time, use `outlier serve [port]`: the first player in the lobby launches the game, and the room resets after each game.
-- **Challenge codes**: every Unlimited result prints a code. A friend runs `outlier challenge OUT-…` to play your exact prompts and try to beat your score.
+  For play over the internet, expose the host's port (default 7777) with [Tailscale](https://tailscale.com), `ngrok tcp 7777`, or a router port-forward. `outlier serve [port]` runs a room server that resets after each game.
+- **Challenge codes**: every Unlimited result prints a code. A friend runs `outlier challenge OUT-…` to play your exact questions and beat your score.
 
-## Unlockables
+## Answers
 
-22 ships, themes and titles, earned through XP levels, streaks, OUTLIER finds, perfect games, party games and challenge wins. Equip them in the **Hangar**.
+- **Autocorrect**: typos, swapped letters, sound-alike spellings (brocolli, pinapple, watermellon), missing spaces and plurals are all fixed, and the reveal says what it corrected. A correctly spelled real word is never turned into a different answer.
+- **Wildcard**: if your answer isn't on our list, press enter again to play it anyway (+25, once per game). Wildcards are saved to `~/.outlier/claims.txt`; open a pull request adding good ones to the bank.
+- **OUTLIER (100 pts)** is reserved for genuinely deep cuts. Fast answers earn up to +10, and The Moon or better in a row builds a combo.
 
-Ships: Pod, Shuttle, Saucer, Starhawk, Leviathan, Golden Comet, Rubber Duck, Party UFO
-Themes: Mission Control, Phosphor, Synthwave, Solar Flare, The Void, Aurora
-Titles: Cadet, Navigator, Oddball, Party Captain, Daily Devotee, Flawless, Walking Lexicon, Commander
+## Progress
 
-Progress is saved in `~/.outlier/save.json` (set `OUTLIER_HOME` to move it).
+50 levels and 11 ranks (Cadet to Galactic Legend), daily quests, stardust ✦, supply crates (ships, exhaust trails, themes, titles, power-ups; an Epic or better at least every 10 crates), a codex of every answer you've found, and achievement unlocks.
 
-## 104,389 prompts
+## Questions
 
-`outlier count` prints the exact number.
+`outlier count` prints the exact numbers.
 
-- **58 hand-written categories** (fruits, dog breeds, Unix commands, Greek gods, git commands…) with answers sorted into six rarity tiers, in [`src/bank.js`](src/bank.js). Typos, plurals and alternate spellings are accepted.
-- **209 letter variants** of those ("Name a dog breed that starts with B").
-- **104,122 word puzzles** generated from the [SCOWL](http://wordlist.aspell.net/) English word lists, such as *"Name a word that starts with CO and ends with TY"* or *"Name a 7-letter word containing USTI"*. SCOWL ranks words by how common they are, which gives each answer its altitude. Every puzzle passes a quality check: it has easy answers, rare answers, and isn't so broad that anything works.
-
-Games alternate between categories and word puzzles.
+- **Hand-written "Name a ___" categories**: pop culture (movies, shows, games, music, athletes, brands, fast food), everyday things, food, animals, places, sports and more, each with six rarity tiers, in [`src/bank.js`](src/bank.js), [`src/bank2.js`](src/bank2.js) and [`src/bank3.js`](src/bank3.js).
+- **Letter variants** of those ("Name a rapper that starts with K").
+- **Word Lab puzzles** generated from the [SCOWL](http://wordlist.aspell.net/) English word lists, ranked by how common each word is. Only in Word Lab.
 
 ## Commands
 
 ```
 outlier                  menu
+outlier campaign         60 missions
+outlier rapid            rapid fire
+outlier survival         survival
+outlier wordlab          spelling puzzles
+outlier crates           supply crates
+outlier quests           daily quests
+outlier codex            answers you've found
+outlier update           update now (progress kept)
 outlier daily            today's launch
 outlier play             unlimited
 outlier party            same keyboard
@@ -90,7 +109,7 @@ outlier count            how many prompts exist
 
 ## Contributing
 
-Add or improve a category in [`src/bank.js`](src/bank.js): six tiers from most common to rarest, separated by ` / `, with alternate spellings joined by `|`. Run `npm test` before opening a pull request.
+Add or improve a category in the bank files: six tiers from most common to rarest, separated by ` / `, with alternate spellings joined by `|`. Run `npm test` before opening a pull request.
 
 To rebuild the word data: download a SCOWL release, then run `npm run build:words -- /path/to/scowl-dir`.
 

@@ -4,6 +4,11 @@ import net from 'node:net';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { pickPrompts } from './prompts.js';
+import { dictionary } from './words.js';
+import { setWordCheck } from './game.js';
+
+// Same autocorrect rule as solo play: real words are never rewritten into other answers.
+setWordCheck((w) => { const e = dictionary().byWord.get(w); return !!e && e.level <= 50; });
 import { matchAnswer, scoreRounds, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, rareExamples } from './game.js';
 
 export const DEFAULT_PORT = 7777;

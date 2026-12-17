@@ -19,28 +19,29 @@ export function letterVariants(base) {
   return [...letters].sort().map((l) => letterPrompt(base, l)).filter(goodLetterPrompt);
 }
 
-function categoryPrompt(r, used) {
-  for (let tries = 0; tries < 50; tries++) {
+// letterShare: how often a round narrows the category to a starting letter.
+function categoryPrompt(r, used, avoid, letterShare) {
+  for (let tries = 0; tries < 400; tries++) {
     const base = PROMPTS[Math.floor(r() * PROMPTS.length)];
     if (used.has(base.id)) continue;
+    if (tries < 300 && avoid.has(base.base)) continue; // seen recently: skip while there are fresh ones
     used.add(base.id);
-    if (r() < 0.45) return base;
+    if (r() >= letterShare) return base;
     const variants = letterVariants(base);
     if (variants.length) return variants[Math.floor(r() * variants.length)];
     return base;
   }
-  return PROMPTS[0];
+  return PROMPTS.find((p) => !used.has(p.id)) || PROMPTS[0];
 }
 
-// Rounds alternate: category, word, category, word... (word puzzles on 2, 4, 6)
-// kind: 'mix' (default), 'words' or 'cats'
-export function pickPrompts(seed, count = ROUNDS, kind = 'mix') {
+// kind: 'cats' (default: "Name a ___" questions), 'letters' (every round has a starting letter)
+// or 'words' (Word Lab spelling puzzles). avoid: base ids seen recently, so games don't repeat.
+export function pickPrompts(seed, count = ROUNDS, kind = 'cats', avoid = new Set()) {
   const r = rng(seed);
   const used = new Set();
   const out = [];
   for (let i = 0; i < count; i++) {
-    const word = kind === 'words' || (kind === 'mix' && i % 2 === 1);
-    out.push(word ? randomWordPrompt(r, used) : categoryPrompt(r, used));
+    out.push(kind === 'words' ? randomWordPrompt(r, used) : categoryPrompt(r, used, avoid, kind === 'letters' ? 1 : 0.2));
     used.add(out[i].id);
   }
   return out;

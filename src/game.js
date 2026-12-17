@@ -41,7 +41,7 @@ function singular(s) {
 // Optimal string alignment distance: a swapped pair of letters counts as one typo.
 export function levenshtein(a, b) {
   if (a === b) return 0;
-  if (Math.abs(a.length - b.length) > 2) return 99;
+  if (Math.abs(a.length - b.length) > 3) return 99;
   const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
   for (let j = 0; j <= b.length; j++) d[0][j] = j;
   for (let i = 1; i <= a.length; i++) {
@@ -81,26 +81,75 @@ export function indexFor(prompt) {
   return index;
 }
 
-export const PROMPTS = BANK.map(parseEntry);
+// Prompts kept in the file for history but left out of play: too niche for a party game.
+const RETIRED = new Set(['Name a Unix command', 'Name a git command', 'Name a programming language', 'Name a Shakespeare play', 'Name a constellation', 'Name a moon in our solar system', 'Name a word that rhymes with "cat"']);
+export const PROMPTS = BANK.filter((e) => !RETIRED.has(e[1])).map(parseEntry);
 
-// Returns { tier, display } or null when the answer is not on the board.
+// Sound-alike key: catches spelling mistakes that edit distance alone misses
+// ("nite" ~ "night", "foto" ~ "photo", "brocolli" ~ "broccoli").
+export function soundKey(s) {
+  return s.replace(/ /g, '')
+    .replace(/ph/g, 'f').replace(/gh/g, '').replace(/ck/g, 'k').replace(/q/g, 'k').replace(/c([eiy])/g, 's$1').replace(/c/g, 'k')
+    .replace(/x/g, 'ks').replace(/z/g, 's').replace(/wh/g, 'w').replace(/y/g, 'i').replace(/ee|ea|ie/g, 'i').replace(/oo|ou/g, 'u')
+    .replace(/(.)\1+/g, '$1')
+    .replace(/(?!^)[aeiou]/g, '');
+}
+const typoBudget = (len) => (len <= 3 ? 0 : len <= 5 ? 1 : len <= 9 ? 2 : 3);
+
+function soundIndexFor(prompt) {
+  if (prompt.soundIndex) return prompt.soundIndex;
+  const m = new Map();
+  for (const [key, hit] of indexFor(prompt)) {
+    if (key.length < 4) continue;
+    const k = soundKey(key);
+    if (!m.has(k)) m.set(k, hit); else if (m.get(k).display !== hit.display) m.set(k, null); // ambiguous
+  }
+  Object.defineProperty(prompt, 'soundIndex', { value: m, enumerable: false });
+  return m;
+}
+
+// Optional real-word check (set by the app from the dictionary): a correctly spelled real
+// word is never autocorrected into a different answer ("apple" must not become "apply").
+let isRealWord = () => false;
+export function setWordCheck(fn) { isRealWord = fn; }
+
+// Returns { tier, display, corrected? } or null when the answer is not on the board.
 export function matchAnswer(prompt, input) {
   const n = normalize(input);
   if (!n) return null;
   const index = indexFor(prompt);
-  if (prompt.exact) return index.get(n.replace(/ /g, '')) || null;
-  const direct = index.get(n) || index.get(singular(n));
+  const squashed = n.replace(/ /g, '');
+  const direct = index.get(n) || index.get(squashed) || (prompt.exact ? null : index.get(singular(n)));
   if (direct) return direct;
-  if (n.length < 4) return null;
-  const allowed = n.length >= 9 ? 2 : 1;
-  let best = null;
-  let bestDist = allowed + 1;
+  if (prompt.exact || squashed.length < 4) return null;
+  const realWord = !n.includes(' ') && isRealWord(n) && isRealWord(singular(n));
+  // 1. spacing ("ice cream" vs "icecream")
+  for (const [key, hit] of index) if (key.replace(/ /g, '') === squashed) return { ...hit, corrected: true };
+  // 2. closest spelling within a budget that grows with word length; ties go to the same first letter
+  const allowed = typoBudget(squashed.length);
+  let best = null; let bestScore = Infinity; let tie = false;
   for (const [key, hit] of index) {
     if (key.length < 4) continue;
     const d = levenshtein(n, key);
-    if (d < bestDist) { best = hit; bestDist = d; }
+    if (d > allowed) continue;
+    const score = d * 2 + (key[0] === n[0] ? 0 : 1);
+    if (score < bestScore) { best = hit; bestScore = score; tie = false; }
+    else if (score === bestScore && best && hit.display !== best.display) tie = true;
   }
-  return best;
+  if (realWord) return null;
+  if (best && !tie) return { ...best, corrected: true };
+  // 3. sounds the same
+  const snd = soundIndexFor(prompt).get(soundKey(squashed));
+  if (snd) return { ...snd, corrected: true };
+  // 4. a unique start of a long answer ("tyrannosa" -> tyrannosaurus rex)
+  if (!prompt.exact && squashed.length >= 5) {
+    let only = null;
+    for (const [key, hit] of index) {
+      if (key.replace(/ /g, '').startsWith(squashed)) { if (only && only.display !== hit.display) { only = null; break; } only = hit; }
+    }
+    if (only) return { ...only, corrected: true };
+  }
+  return null;
 }
 
 // --- seeded randomness -----------------------------------------------------

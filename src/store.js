@@ -37,6 +37,7 @@ export function freshSave() {
     quests: null,
     campaign: {},          // mission index -> stars (0-3)
     lastUpdateCheck: 0,
+    recent: [],            // recently played question ids, so games don't repeat
   };
 }
 

@@ -19,8 +19,8 @@ test('every hand-written prompt has six tiers and answers', () => {
 test('matching: exact, aliases, plurals, typos, articles', () => {
   assert.equal(matchAnswer(fruit, 'Apple').tier, 0);
   assert.equal(matchAnswer(fruit, 'apples').tier, 0);
-  assert.equal(matchAnswer(fruit, 'the durian').tier, 5);
-  assert.equal(matchAnswer(fruit, 'durain').tier, 5); // typo
+  assert.equal(matchAnswer(fruit, 'the jabuticaba').tier, 5);
+  assert.equal(matchAnswer(fruit, 'jabuticabba').tier, 5); // typo
   assert.equal(matchAnswer(fruit, 'starfruit').display, 'star fruit');
   assert.equal(matchAnswer(fruit, 'Lychée').tier, 4);
   assert.equal(matchAnswer(fruit, 'car'), null);
@@ -101,4 +101,43 @@ test('progress: xp, streaks and unlocks', () => {
   assert.equal(levelFor(0), 1);
   assert.equal(levelFor(500), 2);
   assert.equal(normalize("  The Durian's! "), 'durians');
+});
+
+test('autocorrect fixes common misspellings but not wrong answers', async () => {
+  const { PROMPTS: P } = await import('../src/game.js');
+  const veg = P.find((p) => p.prompt === 'Name a vegetable');
+  assert.equal(matchAnswer(veg, 'brocolli').display, 'broccoli');
+  assert.equal(matchAnswer(veg, 'zuchini').display, 'zucchini');
+  assert.equal(matchAnswer(fruit, 'pinapple').display, 'pineapple');
+  assert.equal(matchAnswer(fruit, 'watermellon').display, 'watermelon');
+  assert.equal(matchAnswer(fruit, 'stawberry').display, 'strawberry');
+  assert.ok(matchAnswer(fruit, 'pinapple').corrected);
+  assert.equal(matchAnswer(fruit, 'table'), null);
+});
+
+test('normal games are all "Name a ___" questions; spelling puzzles only in Word Lab', () => {
+  for (let seed = 0; seed < 60; seed++) {
+    for (const p of pickPrompts(seed)) assert.ok(!p.category.startsWith('word'), p.prompt);
+  }
+  assert.ok(pickPrompts(1, 7, 'words').every((p) => p.category.startsWith('word')));
+});
+
+test('recently seen questions are avoided', () => {
+  const first = pickPrompts(5).map((p) => p.base);
+  const next = pickPrompts(6, 7, 'cats', new Set(first)).map((p) => p.base);
+  assert.equal(next.filter((b) => first.includes(b)).length, 0);
+});
+
+test('speed bonus rewards quick answers', async () => {
+  const { speedBonus } = await import('../src/game.js');
+  assert.equal(speedBonus(2000), 10);
+  assert.equal(speedBonus(20000), 0);
+  assert.deepEqual(scoreRounds([0], [1000]).map((r) => r.total), [20]);
+});
+
+test('update version compare', async () => {
+  const { newer } = await import('../src/update.js');
+  assert.ok(newer('2.1.0', '2.0.9'));
+  assert.ok(!newer('2.0.0', '2.0.0'));
+  assert.ok(!newer('1.9.9', '2.0.0'));
 });

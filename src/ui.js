@@ -196,6 +196,7 @@ export function timedInput({ render, deadline, validate, extraKey = null }) {
   return new Promise((resolve) => {
     let buf = '';
     let msg = '';
+    let good = false;
     let hint = '';
     let busy = false;
     let shake = 0;
@@ -203,7 +204,7 @@ export function timedInput({ render, deadline, validate, extraKey = null }) {
     let end = deadline;
     const started = Date.now();
     const api = { addTime: (ms) => { end += ms; }, setHint: (h) => { hint = h; }, setMsg: (m) => { msg = m; } };
-    const draw = () => paint(render({ buf, msg, hint, left: Math.max(0, end - Date.now()), elapsed: Date.now() - started, busy, shake }));
+    const draw = () => paint(render({ buf, msg, good, hint, left: Math.max(0, end - Date.now()), elapsed: Date.now() - started, busy, shake }));
     const finish = (r) => { if (done) return; done = true; clearInterval(tick); handler = null; resolve({ ...r, ms: Date.now() - started }); };
     const tick = setInterval(() => {
       if (shake > 0) shake--;
@@ -223,6 +224,8 @@ export function timedInput({ render, deadline, validate, extraKey = null }) {
         if (done) return;
         if (r.fatal) return finish({ quit: true, error: r.msg });
         if (r.ok) return finish({ text, result: r });
+        if (r.keep) { msg = r.msg || ''; good = true; buf = ''; return draw(); }
+        good = false;
         msg = r.msg || `"${text}" is not on the board`;
         buf = ''; shake = 6;
         out.write('\x07');
@@ -232,7 +235,7 @@ export function timedInput({ render, deadline, validate, extraKey = null }) {
       if (k.name === 'backspace') buf = buf.slice(0, -1);
       else if (k.ctrl && k.name === 'u') buf = '';
       else if (k.ctrl && k.name === 'w') buf = buf.replace(/\S+\s*$/, '');
-      else if (s && s.length === 1 && s >= ' ' && !k.ctrl && !k.meta && buf.length < 40) { buf += s; msg = ''; }
+      else if (s && s.length === 1 && s >= ' ' && !k.ctrl && !k.meta && buf.length < 40) { buf += s; if (!good) msg = ''; }
       draw();
     };
     draw();
