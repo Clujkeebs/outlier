@@ -1,3 +1,4 @@
+import { BANK2 } from './bank2.js';
 import { BANK3 } from './bank3.js';
 import { BANK } from './bank.js';
 
@@ -83,8 +84,10 @@ export function indexFor(prompt) {
 }
 
 // Prompts kept in the file for history but left out of play: too niche for a party game.
-const RETIRED = new Set(['Name a Unix command', 'Name a git command', 'Name a programming language', 'Name a Shakespeare play', 'Name a constellation', 'Name a moon in our solar system', 'Name a word that rhymes with "cat"']);
-export const PROMPTS = [...BANK, ...BANK3].filter((e) => !RETIRED.has(e[1])).map(parseEntry);
+const RETIRED = new Set(['Name a Unix command', 'Name a git command', 'Name a programming language', 'Name a Shakespeare play', 'Name a constellation', 'Name a moon in our solar system', 'Name a word that rhymes with "cat"',
+  // covered by the pop culture bank
+  'Name a toy', 'Name a music genre', 'Name a famous landmark', 'Name a candy']);
+export const PROMPTS = [...BANK, ...BANK2, ...BANK3].filter((e) => !RETIRED.has(e[1])).map(parseEntry);
 
 // Sound-alike key: catches spelling mistakes that edit distance alone misses
 // ("nite" ~ "night", "foto" ~ "photo", "brocolli" ~ "broccoli").
@@ -103,7 +106,8 @@ function soundIndexFor(prompt) {
   for (const [key, hit] of indexFor(prompt)) {
     if (key.length < 4) continue;
     const k = soundKey(key);
-    if (!m.has(k)) m.set(k, hit); else if (m.get(k).display !== hit.display) m.set(k, null); // ambiguous
+    if (!m.has(k)) m.set(k, hit);
+    else if (m.get(k) && m.get(k).display !== hit.display) m.set(k, null); // two answers sound alike: ambiguous
   }
   Object.defineProperty(prompt, 'soundIndex', { value: m, enumerable: false });
   return m;

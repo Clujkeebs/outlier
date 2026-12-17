@@ -141,3 +141,7 @@ test('update version compare', async () => {
   assert.ok(!newer('2.0.0', '2.0.0'));
   assert.ok(!newer('1.9.9', '2.0.0'));
 });
+
+test('wrong answers never crash matching on any prompt', () => {
+  for (const p of PROMPTS) for (const w of ['zzqqxx', 'blorptastic', 'aaaa', 'the thing']) matchAnswer(p, w);
+});

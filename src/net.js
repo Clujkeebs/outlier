@@ -44,6 +44,7 @@ export function lanAddresses() {
 
 // --- server -----------------------------------------------------------------
 export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypto.randomInt(2 ** 31), roundMs = ROUND_SECONDS * 1000, revealMs = 7000, firstIsHost = false, recycleMs = 0 } = {}) {
+  dictionary(); // load the word list before the first round, not during it
   let resolveFinished;
   const finished = new Promise((r) => { resolveFinished = r; });
   const hostToken = crypto.randomBytes(12).toString('hex');
