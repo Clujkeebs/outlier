@@ -1,263 +1,321 @@
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  TIERS, MISS, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, COMBO_FROM, matchAnswer, scoreRounds, tierOf, shareText,
-  encodeChallenge, decodeChallenge, rareExamples, localDate, dayNumber, dailySeed,
+  TIERS, MISS, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, COMBO_FROM, PROMPTS, matchAnswer, scoreRounds, tierOf, shareText,
+  encodeChallenge, decodeChallenge, rareExamples, localDate, dayNumber, dailySeed, speedBonus, normalize,
 } from './game.js';
 import { pickPrompts, countAllPrompts } from './prompts.js';
 import { load, save as persist } from './store.js';
-import { UNLOCKS, SHIPS, THEMES, levelFor, xpForLevel, recordGame, refreshUnlocks, currentStreak } from './unlocks.js';
+import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, currentStreak, rankFor, MAX_LEVEL } from './unlocks.js';
+import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
+import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
+import { VERSION, checkForUpdate, runUpdate } from './update.js';
+import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
 
-const { accent, second, dim, col, B, R, frame, paint, box, center, padEnd, padStart, cut, visLen } = ui;
+const { accent, second, dim, col, B, R, frame, paint, box, center, padEnd, padStart, cut, gradient, PALETTES, rgb } = ui;
 let S = load();
+let latest = null; // newer version on GitHub, if any
 const saveNow = () => persist(S);
-
-// ---------------------------------------------------------------- helpers
-const shipOf = (id = S.equipped.ship) => SHIPS[id] || SHIPS.pod;
-const titleName = () => UNLOCKS.find((u) => u.id === S.equipped.title)?.name || 'Cadet';
 const W = () => ui.WIDTH();
+const today = () => localDate();
 
-function tierTag(t, withPts = false) {
-  const tier = tierOf(t);
-  return col(tier.color, B + tier.name + R) + (withPts ? dim(` +${tier.points}`) : '');
+// ---------------------------------------------------------------- look & feel helpers
+function shipOf(id = S.equipped.ship) {
+  const s = SHIPS[id] || SHIPS.pod;
+  const xterm = s.color != null ? s.color : null;
+  return { ...s, rgb: s.rgb || (xterm != null ? x256rgb(xterm) : [245, 245, 255]) };
 }
+function x256rgb(n) {
+  if (n >= 232) { const v = 8 + (n - 232) * 10; return [v, v, v]; }
+  const i = n - 16; const lv = [0, 95, 135, 175, 215, 255];
+  return [lv[Math.floor(i / 36) % 6], lv[Math.floor(i / 6) % 6], lv[i % 6]];
+}
+const allTitles = () => [...UNLOCKS.filter((u) => u.kind === 'title'), ...CRATE_ITEMS.filter((i) => i.kind === 'title')];
+const titleName = () => allTitles().find((u) => u.id === S.equipped.title)?.name || 'Cadet';
+const stardust = (n) => rgb([255, 215, 90]) + `✦ ${n.toLocaleString()}` + R;
+const stars = (n, of = 3) => rgb([255, 210, 60]) + '★'.repeat(n) + R + dim('☆'.repeat(of - n));
+
+function tierTag(t) { const tier = tierOf(t); return col(tier.color, B + tier.name + R); }
+function legend() { return TIERS.map((t) => col(t.color, t.short) + dim(` ${t.points}`)).join(dim(' · ')); }
 
 function statusLine() {
   const lvl = levelFor(S.xp);
+  const rank = rankFor(lvl);
   const lo = xpForLevel(lvl);
   const hi = xpForLevel(lvl + 1);
-  const streak = currentStreak(S, localDate());
+  const frac = lvl >= MAX_LEVEL ? 1 : (S.xp - lo) / (hi - lo);
+  const streak = currentStreak(S, today());
+  const atRisk = streak > 0 && !S.daily[today()];
+  const q = todaysQuests(S, today());
   return [
-    second(`${titleName()} ${B}${S.name}${R}`),
-    accent(`LV ${lvl}`) + ' ' + dim(ui.bar((S.xp - lo) / (hi - lo), 12, '■', '·')),
-    streak ? col(208, `streak ${streak}`) : dim('no streak'),
+    col(rank.color, B + rank.name + R) + ' ' + second(`${S.name}`),
+    accent(`LV ${lvl}`) + ' ' + gradient(ui.bar(frac, 10, '■', '·'), PALETTES.title),
+    stardust(S.stardust),
+    streak ? (atRisk ? col(196, B + `streak ${streak} at risk!` + R) : col(208, `streak ${streak}`)) : dim('no streak'),
+    dim(`quests ${q.filter((x) => x.done).length}/3`),
   ].join(dim('  ·  '));
 }
 
 function header() {
-  return [
+  const t = Date.now() / 4000;
+  const lines = [
     '',
-    ...ui.LOGO.map((l) => center(accent(l))),
-    center(dim('name the answer nobody else would')),
+    ...ui.LOGO.map((l, k) => center(gradient(l, PALETTES.title, t + k * 0.04))),
+    center(dim('name the answer nobody else would') + dim(`  ·  v${VERSION}`)),
     '',
     center(statusLine()),
-    '',
   ];
-}
-
-function legend() {
-  return TIERS.map((t) => col(t.color, t.short) + dim(` ${t.points}`)).join(dim(' · '));
+  if (latest) lines.push(center(rgb([120, 255, 160]) + B + `✚ update v${latest} available — choose "Update" in the menu` + R));
+  lines.push('');
+  return lines;
 }
 
 function copyToClipboard(text) {
   const tries = process.platform === 'darwin' ? [['pbcopy']] : process.platform === 'win32' ? [['clip']] : [['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '-b']];
-  for (const [cmd, ...args] of tries) {
-    const r = spawnSync(cmd, args, { input: text });
-    if (r.status === 0) return true;
-  }
+  for (const [cmd, ...args] of tries) { const r = spawnSync(cmd, args, { input: text }); if (r.status === 0) return true; }
   return false;
 }
 
-// ---------------------------------------------------------------- launch animation
-function sceneRows() { return Math.max(10, Math.min(22, ui.rows() - 12)); }
-
-function drawScene({ y, tier, H, frameNo, shake = 0, flame = false, sparkle = false, smoke = false, highlight = -1 }) {
-  const theme = ui.getTheme();
-  const ship = shipOf();
-  const art = ship.art;
-  const sw = Math.max(...art.map((l) => l.length));
-  const areaW = 24;
-  const x0 = Math.floor((areaW - sw) / 2) + shake;
-  const bandRow = (t) => H - 4 - Math.round((t * (H - 5)) / 5);
-  const lines = [];
-  for (let row = 0; row < H; row++) {
-    const cells = Array.from({ length: areaW }, (_, x) => {
-      const h = (row * 31 + x * 17 + 7) % 53;
-      if (row < H - 3 && h === 0) return col(theme.star, frameNo % 6 === (x % 6) ? '*' : '.');
-      if (row < H * 0.5 && h === 11) return col(theme.star, '·');
-      return ' ';
-    });
-    if (row === H - 1) {
-      lines.push(dim('▀'.repeat(areaW)) + '  ' + dim('ground control'));
-      continue;
-    }
-    const sr = row - Math.round(y);
-    if (sr >= 0 && sr < art.length) {
-      [...art[sr]].forEach((ch, k) => { if (ch !== ' ' && cells[x0 + k] !== undefined) cells[x0 + k] = col(ship.color ?? theme.second, B + ch + R); });
-    }
-    if (flame && sr >= art.length && sr < art.length + 2) {
-      const f = sr === art.length ? (frameNo % 2 ? "'^'" : '^"^') : (frameNo % 2 ? ' . ' : " ' ");
-      const fx = x0 + Math.floor(sw / 2) - 1;
-      [...f].forEach((ch, k) => { if (ch !== ' ' && cells[fx + k] !== undefined) cells[fx + k] = col(sr === art.length ? 208 : 196, ch); });
-    }
-    if (smoke && sr >= -2 && sr < 0) {
-      const s = frameNo % 2 ? ' ~ ~ ~ ' : '~ ~ ~ ~';
-      [...s].forEach((ch, k) => { if (ch !== ' ' && cells[x0 + k - 1] !== undefined) cells[x0 + k - 1] = col(244, ch); });
-    }
-    if (sparkle) {
-      const near = Math.abs(row - (y + 1)) <= 2;
-      if (near) for (let x = 0; x < areaW; x++) if ((x * 7 + row * 13 + frameNo * 5) % 9 === 0 && cells[x] === ' ') cells[x] = col(frameNo % 2 ? 201 : 213, '✦');
-    }
-    let label = '';
-    for (let t = 0; t < TIERS.length; t++) {
-      if (row === bandRow(t) + 1) {
-        const hit = t === highlight;
-        label = col(TIERS[t].color, (hit ? B + '◀ ' : '─ ') + TIERS[t].name + R) + dim(` ${TIERS[t].points}`);
-      }
-    }
-    lines.push(cells.join('') + '  ' + label);
-  }
-  return { lines, bandRow };
+async function message(title, sub = '', wait = 0) {
+  paint([...header(), ...frame([B + second(title) + R, dim(sub), '', dim('press any key')])]);
+  await ui.anyKey(wait);
 }
 
-async function launch(tier, top = []) {
-  const H = sceneRows();
-  const start = H - 4;
-  const bandRow = (t) => H - 4 - Math.round((t * (H - 5)) / 5);
-  const show = (opts, extra = []) => paint([...top, ...frame(drawScene({ H, ...opts }).lines), ...extra]);
+// ---------------------------------------------------------------- launch
+const sceneRows = () => Math.max(10, Math.min(22, ui.rows() - 13));
+
+async function launch(tier, top, pts = null) {
+  const sc = new Scene({ H: sceneRows(), ship: shipOf(), trail: S.equipped.trail });
+  const show = (extra = []) => paint([...top, ...frame(sc.render()), ...extra]);
   if (tier < 0) {
-    for (let f = 0; f < 10; f++) { show({ y: start, frameNo: f, shake: f % 2 ? 1 : -1, smoke: f > 2 }); await ui.sleep(70); }
-    show({ y: start, frameNo: 11, smoke: true }, frame([col(MISS.color, B + 'SCRUBBED' + R + dim(' · no points this round'))]));
-    return;
+    sc.smoke = true;
+    for (let f = 0; f < 12; f++) { sc.shake = f % 2 ? 1 : -1; sc.step(); show(); await ui.sleep(60); }
+    sc.shake = 0;
+    sc.highlight = -1;
+    return sc;
   }
-  const target = bandRow(tier);
-  const frames = 10 + tier * 3;
+  // ignition
+  for (let f = 0; f < 4; f++) { sc.shake = f % 2; sc.emit(); sc.step(); show(); await ui.sleep(55); }
+  sc.shake = 0;
+  const start = sc.groundY();
+  const target = sc.bandRow(tier);
+  const frames = 12 + tier * 3;
   for (let f = 0; f <= frames; f++) {
     const p = 1 - Math.pow(1 - f / frames, 3);
-    show({ y: start + (target - start) * p, frameNo: f, flame: f < frames });
-    await ui.sleep(45);
+    sc.shipY = start + (target - start) * p;
+    if (f < frames) sc.emit();
+    sc.step();
+    show();
+    await ui.sleep(40);
   }
-  if (tier === 5) {
-    process.stdout.write('\x07');
-    for (let f = 0; f < 8; f++) { show({ y: target, frameNo: f, sparkle: true, highlight: tier }); await ui.sleep(80); }
-  }
-  show({ y: target, frameNo: 0, highlight: tier });
+  sc.highlight = tier;
+  if (pts) sc.float(`+${pts}`, tier >= 4 ? [255, 120, 230] : [255, 230, 120]);
+  if (tier >= 4) { sc.burst(tier === 5 ? 60 : 25); if (tier === 5) process.stdout.write('\x07'); }
+  for (let f = 0; f < (tier >= 4 ? 22 : 10); f++) { sc.step(); show(); await ui.sleep(50); }
+  return sc;
 }
 
 // ---------------------------------------------------------------- one round
-function roundScreen({ label, prompt, i, total, score, combo, state, playerName }) {
+function roundScreen({ label, prompt, i, total, score, combo, state, seconds, playerName, powerups, rule }) {
   const w = W();
-  const tot = ROUND_SECONDS * 1000;
+  const tot = seconds * 1000;
+  const frac = Math.max(0, Math.min(1, state.left / tot));
   const secs = (state.left / 1000).toFixed(1);
-  const frac = state.left / tot;
-  const timerColor = state.left > 10000 ? 42 : state.left > 5000 ? 220 : 196;
   const kind = prompt.category.startsWith('word') ? 'word puzzle' : prompt.category;
+  const fuseW = w - 14;
+  const lit = Math.round(frac * fuseW);
+  const fuseColor = ui.mix([230, 40, 40], [60, 230, 120], frac);
+  const spark = (Date.now() >> 6) % 2 ? '✸' : '✶';
+  const fuse = rgb(fuseColor) + '━'.repeat(lit) + R + rgb([255, 240, 150]) + B + (lit > 0 ? spark : ' ') + R + dim('┄'.repeat(Math.max(0, fuseW - lit)));
+  const quick = speedBonus(state.elapsed);
   const wrapped = wrap(prompt.prompt, w - 6);
-  const lines = [
+  const shakeIn = ' '.repeat(state.shake % 2 ? 2 : 0);
+  const pw = powerups
+    ? dim('  ·  ') + rgb([120, 220, 255]) + `tab scanner ×${S.powerups.scan || 0}` + R + dim(' · ') + rgb([255, 190, 90]) + `ctrl-o overtime ×${S.powerups.overtime || 0}` + R
+    : '';
+  const ruleText = rule === 'noPad' ? col(196, 'Launchpad scores 0') : rule === 'elite' ? col(201, 'The Moon+ only') : rule === 'sudden' ? col(196, 'sudden death') : '';
+  return frame([
     '',
-    padEnd(accent(B + 'OUTLIER' + R) + dim('  ·  ') + second(label), w - 24) + padStart(dim(`round ${i + 1}/${total}  ·  `) + accent(`${score} pts`), 24),
-    dim('─'.repeat(w)),
+    padEnd(gradient('OUTLIER', PALETTES.title, Date.now() / 3000) + dim('  ·  ') + second(label) + (ruleText ? dim('  ·  ') + ruleText : ''), w - 26) + padStart(dim(`round ${i + 1}/${total}  ·  `) + accent(B + `${score} pts` + R), 26),
+    gradient('─'.repeat(w), PALETTES.title, Date.now() / 5000),
     '',
     (playerName ? col(213, B + playerName + R) + dim(' is up  ·  ') : '') + dim(kind),
     ...box(wrapped.map((l) => B + l + R), w),
     '',
-    col(timerColor, '⏱ ' + ui.bar(frac, w - 12)) + ' ' + col(timerColor, padStart(secs + 's', 6)),
+    rgb(fuseColor) + '⏱ ' + R + fuse + ' ' + rgb(fuseColor) + B + padStart(secs + 's', 6) + R,
+    quick > 0 ? rgb([120, 255, 200]) + `⚡ quick bonus +${quick}` + R : dim('⚡ quick bonus gone — rarity is all that counts now'),
     '',
-    ' '.repeat(state.shake % 2 ? 2 : 0) + accent('❯ ') + B + state.buf + R + (state.busy ? dim(' …') : accent('▌')),
-    state.msg ? ' '.repeat(state.shake % 2 ? 2 : 0) + col(196, '✗ ' + state.msg) + dim('  · keep trying') : '',
+    shakeIn + accent('❯ ') + B + state.buf + R + (state.busy ? dim(' …') : accent('▌')),
+    state.msg ? shakeIn + col(196, '✗ ' + state.msg) + dim('  · keep trying') : state.hint ? rgb([120, 220, 255]) + '◎ ' + state.hint + R : '',
     '',
     legend(),
-    combo > 1 ? col(208, `combo ×${combo}`) + dim(` · land ${TIERS[COMBO_FROM].name} or higher to keep it`) : dim(`land ${TIERS[COMBO_FROM].name}+ twice in a row to start a combo`),
+    combo > 1 ? gradient(`🔥 combo ×${combo}`, PALETTES.fire) + dim(` · land ${TIERS[COMBO_FROM].name}+ to keep it burning`) : dim(`land ${TIERS[COMBO_FROM].name}+ twice in a row to start a combo`),
     '',
-    dim('enter submit · wrong answers can be retried · ctrl-u clear · esc quit'),
-  ];
-  return frame(lines);
+    dim('enter submit · retry wrong answers · esc quit') + pw,
+  ]);
 }
 
 function wrap(text, w) {
-  const out = [];
-  let line = '';
-  for (const word of text.split(' ')) {
-    if ((line + ' ' + word).trim().length > w) { out.push(line); line = word; } else line = (line + ' ' + word).trim();
-  }
+  const out = []; let line = '';
+  for (const word of text.split(' ')) { if ((line + ' ' + word).trim().length > w) { out.push(line); line = word; } else line = (line + ' ' + word).trim(); }
   if (line) out.push(line);
   return out;
 }
+const comboCount = (tiers) => { let c = 0; for (let k = tiers.length - 1; k >= 0 && tiers[k] >= COMBO_FROM; k--) c++; return c; };
 
-function comboCount(tiers) {
-  let c = 0;
-  for (let k = tiers.length - 1; k >= 0 && tiers[k] >= COMBO_FROM; k--) c++;
-  return c;
+function scannerHint(prompt, used) {
+  const pool = [...prompt.tiers[5], ...prompt.tiers[4]].filter((a) => a.core !== false && !used.has(a.display));
+  if (!pool.length) return null;
+  const a = pool[Math.floor(Math.random() * pool.length)];
+  used.add(a.display);
+  const letters = a.display.replace(/[^a-z ]/gi, '');
+  const shown = [...letters].map((c, k) => (k === 0 ? c.toUpperCase() : c === ' ' ? ' ' : '_')).join(' ');
+  return `scanner: ${shown}  (${letters.replace(/ /g, '').length} letters)`;
 }
 
-function revealLines(prompt, tier, display, pts, extra = '') {
+// Plays rounds for one player. opts: { seconds, powerups, rule }
+async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = false, rule = 'mix' }) {
+  const tiers = []; const answers = []; const times = []; const fresh = [];
+  let score = 0;
+  for (let i = 0; i < prompts.length; i++) {
+    const prompt = prompts[i];
+    const combo = comboCount(tiers);
+    const scanned = new Set();
+    const res = await ui.timedInput({
+      deadline: Date.now() + seconds * 1000,
+      render: (state) => roundScreen({ label, prompt, i, total: prompts.length, score, combo, state, seconds, powerups, rule }),
+      validate: (text) => {
+        const hit = matchAnswer(prompt, text);
+        if (!hit) return { ok: false, msg: `"${text}" is not on the board` };
+        if (rule === 'elite' && hit.tier < 3) return { ok: false, msg: `"${hit.display}" is ${TIERS[hit.tier].name} — too common here, go rarer` };
+        return { ok: true, ...hit };
+      },
+      extraKey: powerups ? (s, k, api) => {
+        if (k.name === 'tab') {
+          if (!(S.powerups.scan > 0)) { api.setMsg('no scanners left · find more in supply crates'); return true; }
+          const h = scannerHint(prompt, scanned);
+          if (!h) { api.setMsg('the scanner found nothing new'); return true; }
+          S.powerups.scan--; saveNow(); api.setHint(h); return true;
+        }
+        if (k.ctrl && k.name === 'o') {
+          if (!(S.powerups.overtime > 0)) { api.setMsg('no overtime left · find more in supply crates'); return true; }
+          S.powerups.overtime--; saveNow(); api.addTime(10000); api.setHint('overtime: +10 seconds'); return true;
+        }
+        return false;
+      } : null,
+    });
+    if (res.quit) return null;
+    let tier = res.result ? res.result.tier : -1;
+    tiers.push(tier);
+    answers.push(res.result ? res.result.display : null);
+    times.push(res.result ? res.ms : null);
+    const isNew = res.result ? discover(S, prompt, res.result.display) : false;
+    fresh.push(isNew);
+    let pts = scoreRounds(tiers, times)[i];
+    if (rule === 'noPad' && tier === 0) pts = { ...pts, base: 0, total: pts.total - TIERS[0].points };
+    score += pts.total;
+    const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
+    const sc = await launch(tier, top, pts.total);
+    paint([...top, ...frame(sc.render()), ...revealLines(prompt, tier, answers[i], pts, isNew)]);
+    await ui.anyKey(10000);
+    if (rule === 'sudden' && tier < 0) { prompts = prompts.slice(0, i + 1); break; }
+  }
+  return { tiers, answers, times, fresh, score, prompts };
+}
+
+function revealLines(prompt, tier, display, pts, isNew) {
   const total = prompt.tiers.reduce((n, t) => n + t.filter((a) => a.core !== false).length, 0);
-  const ex = rareExamples(prompt);
+  const parts = [];
+  if (pts.combo) parts.push(gradient(`combo +${pts.combo}`, PALETTES.fire));
+  if (pts.speed) parts.push(rgb([120, 255, 200]) + `quick +${pts.speed}` + R);
+  const ex = rareExamples(prompt, 3);
+  let nearMiss = '';
+  if (tier >= 0 && tier < 5) {
+    const better = prompt.tiers[5].find((a) => a.core !== false) || prompt.tiers[5][0];
+    if (better) nearMiss = dim('an OUTLIER like ') + col(201, better.display) + dim(` would have scored +${TIERS[5].points - TIERS[tier].points} more`);
+  }
   return frame([
     tier < 0
-      ? col(MISS.color, B + 'SCRUBBED' + R) + dim(' · time ran out')
-      : B + second(display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + accent(`  +${pts.total}`) + (pts.combo ? col(208, ` (combo +${pts.combo})`) : '') + extra,
-    dim(`${total.toLocaleString()} answers on the board · rare ones: `) + col(201, ex.join(', ')),
+      ? col(MISS.color, B + 'SCRUBBED' + R) + dim(' · the clock ran out')
+      : B + second(display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(B + `+${pts.total}` + R) + (parts.length ? dim('  (') + parts.join(dim(', ')) + dim(')') : '')
+        + (isNew ? '  ' + gradient(' NEW! ', PALETTES.rare) + dim(' added to codex') : ''),
+    nearMiss || dim(`${total.toLocaleString()} answers on the board · rare ones: `) + col(201, ex.join(', ')),
     '',
     dim('press any key'),
   ]);
 }
 
-// Plays the seven rounds for one player. Returns { tiers, answers, score, points } or null if quit.
-async function playRounds({ label, prompts }) {
-  const tiers = [];
-  const answers = [];
-  let score = 0;
-  for (let i = 0; i < prompts.length; i++) {
-    const prompt = prompts[i];
-    const deadline = Date.now() + ROUND_SECONDS * 1000;
-    const combo = comboCount(tiers);
-    const res = await ui.timedInput({
-      deadline,
-      render: (state) => roundScreen({ label, prompt, i, total: prompts.length, score, combo, state }),
-      validate: (text) => { const hit = matchAnswer(prompt, text); return hit ? { ok: true, ...hit } : { ok: false, msg: `"${text}" is not on the board` }; },
-    });
-    if (res.quit) return null;
-    const tier = res.result ? res.result.tier : -1;
-    tiers.push(tier);
-    answers.push(res.result ? res.result.display : null);
-    const pts = scoreRounds(tiers)[i];
-    score += pts.total;
-    const top = frame(['', accent(B + 'OUTLIER' + R) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
-    await launch(tier, top);
-    const H = sceneRows();
-    paint([...top, ...frame(drawScene({ H, y: tier < 0 ? H - 4 : H - 4 - Math.round((tier * (H - 5)) / 5), frameNo: 0, highlight: tier, smoke: tier < 0 }).lines), '', ...revealLines(prompt, tier, answers[i], pts)]);
-    await ui.anyKey(9000);
+// ---------------------------------------------------------------- results
+async function animateBar(label, from, to, w, colorStops, extraFn) {
+  for (let f = 0; f <= 12; f++) {
+    const v = from + ((to - from) * f) / 12;
+    paint([...extraFn(label + ' ' + gradient(ui.bar(v, w, '█', '░'), colorStops))]);
+    await ui.sleep(30);
   }
-  return { tiers, answers, score };
 }
 
-// ---------------------------------------------------------------- results
-async function results({ label, prompts, run, mode, date, seed, extraLines = [], recordOpts = {} }) {
+async function results({ label, run, mode, date, seed, extraLines = [], recordOpts = {}, campaignInfo = null }) {
+  const prevBest = S.best;
+  const lvlBefore = levelFor(S.xp);
+  const xpBefore = S.xp;
   const rec = recordGame(S, { mode, date, tiers: run.tiers, answers: run.answers, score: run.score, ...recordOpts });
+  const dust = stardustFor(run.score, run.tiers) + (mode === 'daily' ? 25 : 0);
+  S.stardust += dust;
+  const quests = advanceQuests(S, today(), { mode, score: run.score, rounds: run.tiers.map((t, k) => ({ tier: t, answer: run.answers[k], ms: run.times?.[k] })) });
+  if (rec.levelAfter > rec.levelBefore) refreshUnlocks(S);
   saveNow();
-  const pts = scoreRounds(run.tiers);
+  const pts = scoreRounds(run.tiers, run.times || []);
   const share = shareText({ label: `OUTLIER ${label}`, tiers: run.tiers, score: run.score });
-  const code = seed != null ? encodeChallenge({ seed, name: S.name, score: run.score, tiers: run.tiers }) : null;
+  const code = seed != null ? encodeChallenge({ seed, name: S.name, score: run.score, tiers: run.tiers.concat(Array(Math.max(0, ROUNDS - run.tiers.length)).fill(-1)).slice(0, ROUNDS) }) : null;
   const w = W();
-  const rowsOut = prompts.map((p, k) => {
+  const rowsOut = run.prompts.map((p, k) => {
     const t = run.tiers[k];
-    return padEnd(dim(`${k + 1} `) + cut(p.prompt, 34), 37) + padEnd(run.answers[k] ? second(cut(run.answers[k], 16)) : dim('—'), 18) + padEnd(tierTag(t), 14) + padStart(accent(String(pts[k].total)), 4);
+    return padEnd(dim(`${k + 1} `) + cut(p.prompt, 33), 36) + padEnd(run.answers[k] ? second(cut(run.answers[k], 15)) + (run.fresh?.[k] ? col(201, '*') : '') : dim('—'), 18) + padEnd(tierTag(t), 14) + padStart(accent(String(pts[k]?.total ?? 0)), 5);
   });
-  const lvlLine = rec.levelAfter > rec.levelBefore ? col(46, B + `LEVEL UP → ${rec.levelAfter}` + R) : dim(`level ${rec.levelAfter}`);
+  const newBest = run.score > prevBest && prevBest > 0;
+  const top = (n, scoreShown) => frame([
+    '',
+    gradient('MISSION REPORT', PALETTES.title) + dim('  ·  ') + second(label),
+    gradient('─'.repeat(w), PALETTES.title),
+    ...rowsOut.slice(0, n),
+    ...Array(Math.max(0, run.prompts.length - n)).fill(''),
+    gradient('─'.repeat(w), PALETTES.title),
+    padEnd(B + 'TOTAL' + R, w - 10) + padStart(gradient(String(scoreShown), PALETTES.gold), 10),
+    run.tiers.map((t) => col(tierOf(t).color, '██')).join(' ') + dim(`   best ever ${S.best}`) + (newBest && scoreShown === run.score ? '   ' + gradient(' NEW PERSONAL BEST ', PALETTES.gold) : ''),
+  ]);
+  // rows appear one by one, then the total counts up
+  for (let n = 1; n <= run.prompts.length; n++) { paint(top(n, 0)); await ui.sleep(110); }
+  for (let f = 1; f <= 16; f++) { paint(top(run.prompts.length, Math.round((run.score * f) / 16))); await ui.sleep(35); }
+  // xp bar fill
+  const lvl = rec.levelAfter;
+  const lo = xpForLevel(lvl); const hi = xpForLevel(lvl + 1);
+  const fracAfter = lvl >= MAX_LEVEL ? 1 : (S.xp - lo) / (hi - lo);
+  const fracBefore = rec.levelAfter > lvlBefore ? 0 : Math.max(0, (xpBefore - lo) / (hi - lo));
+  const rank = rankFor(lvl);
+  await animateBar(accent(`+${rec.xp} XP`) + dim(`  LV ${lvl} ${rank.name}`), fracBefore, fracAfter, 24, PALETTES.title, (barLine) => [...top(run.prompts.length, run.score), '', barLine]);
+  const xpLine = accent(`+${rec.xp} XP`) + dim(`  LV ${lvl} `) + col(rank.color, rank.name) + ' ' + gradient(ui.bar(fracAfter, 24, '█', '░'), PALETTES.title)
+    + (rec.levelAfter > lvlBefore ? '  ' + gradient(` LEVEL UP! +${rec.levelCrates} crate${rec.levelCrates > 1 ? 's' : ''} `, PALETTES.gold) : '');
   let copied = '';
   for (;;) {
-    paint(frame([
-      '',
-      accent(B + 'MISSION REPORT' + R) + dim('  ·  ') + second(label),
-      dim('─'.repeat(w)),
-      ...rowsOut,
-      dim('─'.repeat(w)),
-      padEnd(B + 'TOTAL' + R, w - 8) + padStart(accent(B + run.score + R), 8),
-      run.tiers.map((t) => col(tierOf(t).color, '██')).join(' ') + dim(`   best ever ${S.best}`),
-      '',
-      accent(`+${rec.xp} XP`) + dim('  ·  ') + lvlLine,
-      ...rec.newUnlocks.map((u) => col(220, `★ UNLOCKED ${u.kind.toUpperCase()}: `) + B + u.name + R + dim(` — ${u.desc}`)),
-      ...extraLines,
-      '',
-      dim('share:'),
-      ...share.split('\n').map((l) => '  ' + l),
-      ...(code ? ['', dim('challenge a friend:  ') + second(`outlier challenge ${code}`)] : []),
-      '',
-      dim('c copy share text · enter menu') + (copied ? '  ' + col(46, copied) : ''),
-    ]));
+    paint([
+      ...top(run.prompts.length, run.score),
+      ...frame([
+        '',
+        xpLine,
+        stardust(S.stardust) + dim(`  (+${dust}${quests.length ? ` +${quests.reduce((a, q) => a + q.reward, 0)} quests` : ''})`) + dim('   crates ') + rgb([255, 200, 90]) + B + (S.crates || 0) + R,
+        ...quests.map((q) => rgb([120, 255, 160]) + `✔ QUEST DONE: ${q.text}` + R + dim(` +${q.reward} ✦`)),
+        ...rec.newUnlocks.map((u) => gradient(`★ UNLOCKED ${u.kind.toUpperCase()}: ${u.name}`, PALETTES.gold) + dim(` — ${u.desc}`)),
+        ...(campaignInfo || []),
+        ...extraLines,
+        '',
+        dim('share: ') + share.split('\n').slice(0, 2).join('  '),
+        ...(code ? [dim('challenge a friend: ') + second(`outlier challenge ${code}`)] : []),
+        '',
+        dim('c copy share text · enter continue') + (copied ? '  ' + col(46, copied) : ''),
+      ]),
+    ]);
     const { s, k } = await ui.nextKey();
     if (s === 'c') { copied = copyToClipboard(share + (code ? `\nbeat me: outlier challenge ${code}` : '')) ? 'copied!' : 'no clipboard tool found'; continue; }
     if (k.name === 'return' || k.name === 'escape' || s === 'q' || s === ' ') return;
@@ -266,64 +324,237 @@ async function results({ label, prompts, run, mode, date, seed, extraLines = [],
 
 // ---------------------------------------------------------------- modes
 async function daily() {
-  const today = localDate();
-  const label = `Daily #${dayNumber(today)}`;
-  const done = S.daily[today];
+  const d = today();
+  const label = `Daily #${dayNumber(d)}`;
+  const done = S.daily[d];
   if (done) {
     const msLeft = new Date(new Date().setHours(24, 0, 0, 0)) - Date.now();
-    const h = Math.floor(msLeft / 3600000);
-    const m = Math.floor((msLeft % 3600000) / 60000);
     const pick = await ui.select(() => [...header(), ...frame([
-      accent(B + label + R) + dim('  ·  already launched today'),
+      gradient(label, PALETTES.title) + dim('  ·  already launched today'),
       '',
       done.tiers.map((t) => col(tierOf(t).color, '██')).join(' ') + '  ' + accent(B + done.score + ' pts' + R),
-      dim(`next daily in ${h}h ${m}m · streak ${currentStreak(S, today)}`),
+      dim(`next daily in ${Math.floor(msLeft / 3600000)}h ${Math.floor((msLeft % 3600000) / 60000)}m · streak ${currentStreak(S, d)}`),
       '',
     ])], [
       { label: 'Play Unlimited', value: 'unlimited' },
+      { label: 'Campaign', value: 'campaign' },
       { label: 'Copy today\'s share text', value: 'copy' },
       { label: 'Back', value: 'back' },
-    ]);
+    ], { animate: 120 });
     if (pick?.value === 'unlimited') return unlimited();
+    if (pick?.value === 'campaign') return campaign();
     if (pick?.value === 'copy') copyToClipboard(shareText({ label: `OUTLIER ${label}`, tiers: done.tiers, score: done.score }));
     return;
   }
-  const prompts = pickPrompts(dailySeed(today));
+  const prompts = pickPrompts(dailySeed(d));
   const run = await playRounds({ label, prompts });
   if (!run) return;
-  await results({ label, prompts, run, mode: 'daily', date: today, seed: null });
+  await results({ label, run, mode: 'daily', date: d, seed: null });
 }
 
 async function unlimited(seedIn = null, challenge = null) {
   const seed = seedIn ?? crypto.randomInt(2 ** 31);
   const label = challenge ? `vs ${challenge.name}` : 'Unlimited';
-  const prompts = pickPrompts(seed);
-  const run = await playRounds({ label, prompts });
+  const run = await playRounds({ label, prompts: pickPrompts(seed), powerups: !challenge });
   if (!run) return;
   let extraLines = [];
   let won = false;
   if (challenge) {
     won = run.score > challenge.score;
-    const verdict = run.score > challenge.score ? col(46, B + 'YOU WIN' + R) : run.score === challenge.score ? col(220, B + 'TIE' + R) : col(196, B + `${challenge.name.toUpperCase()} WINS` + R);
-    extraLines = ['', verdict + dim(`  ·  you ${run.score} vs ${challenge.name} ${challenge.score}`),
-      dim(`${challenge.name}: `) + challenge.tiers.map((t) => col(tierOf(t).color, '██')).join(' ')];
+    const verdict = run.score > challenge.score ? gradient(' YOU WIN ', PALETTES.gold) : run.score === challenge.score ? col(220, B + 'TIE' + R) : col(196, B + `${challenge.name.toUpperCase()} WINS` + R);
+    extraLines = ['', verdict + dim(`  ·  you ${run.score} vs ${challenge.name} ${challenge.score}`)];
   }
-  await results({ label, prompts, run, mode: challenge ? 'challenge' : 'unlimited', seed, extraLines, recordOpts: { won } });
+  await results({ label, run, mode: challenge ? 'challenge' : 'unlimited', seed, extraLines, recordOpts: { won } });
 }
 
 async function challengeMenu(codeArg) {
-  let code = codeArg;
-  if (!code) code = await ui.ask(header, 'Paste a challenge code (OUT-…):', { max: 120 });
+  const code = codeArg || await ui.ask(header, 'Paste a challenge code (OUT-…):', { max: 120 });
   if (!code) return;
   const ch = decodeChallenge(code);
-  if (!ch) { await message('That code does not look right.', 'Codes start with OUT- and come from a friend\'s results screen.'); return; }
-  await message(`${ch.name} scored ${ch.score}. Same seven prompts. Beat it.`, 'press any key to launch', 0);
+  if (!ch) return message('That code does not look right.', 'Codes start with OUT- and come from a friend\'s results screen.');
+  await message(`${ch.name} scored ${ch.score}. Same seven prompts. Beat it.`, 'no power-ups in challenges');
   await unlimited(ch.seed, ch);
 }
 
-async function message(title, sub = '', wait = 0) {
-  paint([...header(), ...frame([B + second(title) + R, dim(sub)])]);
-  await ui.anyKey(wait);
+// ---------------------------------------------------------------- campaign
+async function campaign() {
+  let sectorStart = 0;
+  for (;;) {
+    const items = SECTORS.map((sec, k) => {
+      const first = k * MISSIONS_PER_SECTOR;
+      const open = isUnlocked(S, first);
+      const got = [...Array(MISSIONS_PER_SECTOR).keys()].reduce((a, n) => a + (S.campaign[first + n] || 0), 0);
+      return { label: `${k + 1}. ${sec.name}`, hint: open ? `★ ${got}/30 · ${sec.seconds}s · ${sec.desc}` : 'locked · clear the previous sector', value: k, disabled: !open };
+    });
+    const pick = await ui.select(() => [...header(), ...frame([
+      gradient('CAMPAIGN', PALETTES.title) + dim(`  ·  ${TOTAL_MISSIONS} missions  ·  `) + stars(Math.min(3, 3)).slice(0, 0) + rgb([255, 210, 60]) + `★ ${totalStars(S)}/${TOTAL_MISSIONS * 3}` + R,
+      dim('earn 1 star to unlock the next mission · each sector has its own rule'),
+      '',
+    ])], items, { start: sectorStart, animate: 150 });
+    if (!pick) return;
+    sectorStart = pick.value;
+    await sectorMenu(pick.value);
+  }
+}
+
+async function sectorMenu(k) {
+  const sec = SECTORS[k];
+  let start = 0;
+  for (;;) {
+    const items = [...Array(MISSIONS_PER_SECTOR).keys()].map((n) => {
+      const i = k * MISSIONS_PER_SECTOR + n;
+      const m = mission(i);
+      const open = isUnlocked(S, i);
+      const got = S.campaign[i] || 0;
+      return { label: `Mission ${m.code}`, hint: open ? `${stars(got)}  ${dim(`targets ${m.targets.join(' / ')}`)}` : 'locked', value: i, disabled: !open };
+    });
+    const firstOpen = items.findIndex((it) => !it.disabled && !(S.campaign[it.value] >= 3));
+    const pick = await ui.select(() => [...header(), ...frame([
+      rgb(sec.color) + B + sec.name.toUpperCase() + R + dim(`  ·  ${sec.seconds}s per round  ·  ${MISSION_ROUNDS} rounds`),
+      dim(sec.desc),
+      '',
+    ])], items, { start: start || Math.max(0, firstOpen) });
+    if (!pick) return;
+    start = items.indexOf(pick);
+    await playMission(pick.value);
+  }
+}
+
+async function playMission(i) {
+  const m = mission(i);
+  const rule = m.sector.rule;
+  paint([...header(), ...frame([
+    rgb(m.sector.color) + B + `MISSION ${m.code}` + R + dim(`  ·  ${m.sector.name}`),
+    '',
+    second(m.sector.desc),
+    dim(`${MISSION_ROUNDS} rounds · ${m.sector.seconds}s each · power-ups allowed`),
+    '',
+    `${stars(1)}  ${m.targets[0]} pts`,
+    `${stars(2)}  ${m.targets[1]} pts`,
+    `${stars(3)}  ${m.targets[2]} pts`,
+    '',
+    accent('press enter to launch') + dim(' · esc back'),
+  ])]);
+  for (;;) { const { k } = await ui.nextKey(); if (k.name === 'escape') return; if (k.name === 'return' || k.name === 'enter') break; }
+  const kind = rule === 'words' ? 'words' : rule === 'cats' ? 'cats' : 'mix';
+  const run = await playRounds({ label: `Mission ${m.code}`, prompts: pickPrompts(m.seed, MISSION_ROUNDS, kind), seconds: m.sector.seconds, powerups: true, rule });
+  if (!run) return;
+  const got = starsFor(m, run.score);
+  const before = S.campaign[i] || 0;
+  if (got > before) { S.campaign[i] = got; S.stardust += (got - before) * 20; }
+  const info = ['', `${stars(got)}  ` + (got ? (got > before ? gradient(` +${(got - before) * 20} ✦ for new stars `, PALETTES.gold) : dim('no new stars')) : col(196, `need ${m.targets[0]} for a star`))
+    + (got >= 1 && i + 1 < TOTAL_MISSIONS && before === 0 ? dim('  ·  ') + rgb([120, 255, 160]) + `mission ${mission(i + 1).code} unlocked` + R : '')];
+  await results({ label: `Mission ${m.code}`, run, mode: 'campaign', campaignInfo: info });
+}
+
+// ---------------------------------------------------------------- crates, quests, codex
+async function openCrate() {
+  S.crates -= 1;
+  const result = rollCrate(S);
+  saveNow();
+  const base = () => header();
+  for (let f = 0; f < 16; f++) {
+    paint([...base(), ...frame(['', dim('opening supply crate…'), ...crateFrame(f % 2 ? Math.min(3, f / 4) : -Math.min(3, f / 4))])]);
+    await ui.sleep(60 + f * 6);
+  }
+  const names = CRATE_ITEMS.map((x) => x);
+  const finalLabel = result.item ? result.item.name : result.powerup ? `${POWERUPS[result.powerup].name} ×${result.count}` : `${result.stardust} stardust`;
+  const finalColor = result.item ? RARITY[result.item.rarity].color : 220;
+  let delay = 35;
+  for (let n = 0; n < 22; n++) {
+    const it = names[Math.floor(Math.random() * names.length)];
+    paint([...base(), ...frame(['', dim('▼'), ...crateFrame(0, 2), '', '      ' + col(RARITY[it.rarity].color, B + `» ${it.name} «` + R), dim('▲')])]);
+    await ui.sleep(delay);
+    delay *= 1.13;
+  }
+  const big = result.item && (result.item.rarity === 'epic' || result.item.rarity === 'legendary');
+  for (let f = 0; f < (big ? 14 : 6); f++) {
+    const glow = big ? [[255, 80, 220], [255, 220, 60], [80, 220, 255]][f % 3] : [255, 230, 150];
+    paint([...base(), ...frame([
+      '',
+      ...crateFrame(0, 4, glow),
+      '',
+      '      ' + col(finalColor, B + `» ${finalLabel} «` + R),
+      result.item ? '      ' + col(RARITY[result.item.rarity].color, RARITY[result.item.rarity].name.toUpperCase()) + dim(` ${result.item.kind}`) : '',
+      result.dupe ? '      ' + dim(`duplicate · converted to `) + stardust(result.stardust) : '',
+      big && f % 2 ? '      ' + gradient('✦ ✧ ✦ ✧ ✦ ✧ ✦ ✧ ✦', PALETTES.rare, f / 10) : '',
+    ])]);
+    await ui.sleep(90);
+  }
+  if (big) process.stdout.write('\x07');
+  paint([...base(), ...frame([
+    '',
+    ...crateFrame(0, 4),
+    '',
+    '      ' + col(finalColor, B + `» ${finalLabel} «` + R),
+    result.item ? '      ' + col(RARITY[result.item.rarity].color, RARITY[result.item.rarity].name.toUpperCase()) + dim(` ${result.item.kind}`) + (result.dupe ? dim(' · duplicate → ') + stardust(result.stardust) : rgb([120, 255, 160]) + '  NEW · equip it in the Hangar' + R) : '',
+    '',
+    dim('press any key'),
+  ])]);
+  await ui.nextKey();
+}
+
+async function crates() {
+  for (;;) {
+    const items = [
+      { label: `Open a crate`, hint: S.crates > 0 ? `${S.crates} waiting` : 'none left', value: 'open', disabled: !(S.crates > 0) },
+      { label: `Buy a crate`, hint: `${CRATE_COST} ✦ · you have ${S.stardust}`, value: 'buy', disabled: S.stardust < CRATE_COST },
+      { label: 'Back', value: null },
+    ];
+    const owned = CRATE_ITEMS.filter((x) => S.owned.includes(x.id)).length;
+    const pick = await ui.select(() => [...header(), ...frame([
+      gradient('SUPPLY CRATES', PALETTES.gold) + dim(`  ·  collection ${owned}/${CRATE_ITEMS.length}`),
+      dim('ships, exhaust trails, themes, titles and power-ups · an Epic or better at least every 10 crates'),
+      dim('earn crates by levelling up and finishing all 3 daily quests · buy them with stardust ✦'),
+      '',
+      ...crateFrame(0),
+      '',
+    ])], items.filter((x) => !x.disabled || x.value), { animate: 0 });
+    if (!pick || !pick.value) return;
+    if (pick.value === 'buy') { S.stardust -= CRATE_COST; S.crates += 1; saveNow(); }
+    if (pick.value === 'open' || pick.value === 'buy') await openCrate();
+  }
+}
+
+async function questsScreen() {
+  const list = todaysQuests(S, today());
+  saveNow();
+  const msLeft = new Date(new Date().setHours(24, 0, 0, 0)) - Date.now();
+  paint([...header(), ...frame([
+    gradient('DAILY QUESTS', PALETTES.title) + dim(`  ·  new quests in ${Math.floor(msLeft / 3600000)}h ${Math.floor((msLeft % 3600000) / 60000)}m`),
+    '',
+    ...list.map((q) => {
+      const d = questDef(q.id);
+      return (q.done ? rgb([120, 255, 160]) + '✔ ' : dim('○ ')) + padEnd(q.done ? dim(d.text) : second(d.text), 44) + gradient(ui.bar(q.progress / d.goal, 10, '█', '░'), PALETTES.title) + dim(` ${q.progress}/${d.goal}  `) + stardust(d.reward) + R;
+    }),
+    '',
+    dim('finish all three for a bonus supply crate'),
+    '',
+    dim('press any key'),
+  ])]);
+  await ui.nextKey();
+}
+
+async function codex() {
+  const prog = codexProgress(S, PROMPTS).sort((a, b) => b.found / b.total - a.found / a.total);
+  const found = prog.reduce((a, p) => a + p.found, 0);
+  const total = prog.reduce((a, p) => a + p.total, 0);
+  const words = (S.codex.words || []).length;
+  let off = 0;
+  const per = Math.max(5, ui.rows() - 20);
+  for (;;) {
+    paint([...header(), ...frame([
+      gradient('CODEX', PALETTES.rare) + dim(`  ·  ${found}/${total} category answers discovered  ·  ${words} puzzle words`),
+      '',
+      ...prog.slice(off, off + per).map((p) => padEnd(second(cut(p.prompt.replace(/^Name (a|an) /, ''), 30)), 32) + gradient(ui.bar(p.found / p.total, 24, '█', '░'), PALETTES.rare) + dim(` ${p.found}/${p.total}`)),
+      '',
+      dim(`↑↓ scroll (${off + 1}-${Math.min(prog.length, off + per)} of ${prog.length}) · esc back`),
+    ])]);
+    const { s, k } = await ui.nextKey();
+    if (k.name === 'down' || s === 'j') off = Math.min(prog.length - per, off + 1);
+    else if (k.name === 'up' || s === 'k') off = Math.max(0, off - 1);
+    else if (k.name === 'escape' || k.name === 'return' || s === 'q') return;
+  }
 }
 
 // ---------------------------------------------------------------- party (same keyboard)
@@ -331,7 +562,7 @@ async function party() {
   const names = [];
   for (;;) {
     const n = await ui.ask(() => [...header(), ...frame([
-      accent(B + 'PARTY MODE' + R) + dim('  ·  same keyboard, 2–8 players, pass it around'),
+      gradient('PARTY MODE', PALETTES.rare) + dim('  ·  same keyboard, 2–8 players, pass it around'),
       '',
       ...names.map((x, k) => second(`${k + 1}. ${x}`)),
       '',
@@ -342,12 +573,12 @@ async function party() {
     if (names.length >= 8) break;
   }
   const prompts = pickPrompts(crypto.randomInt(2 ** 31));
-  const players = names.map((name) => ({ name, tiers: [], answers: [], points: [], score: 0 }));
+  const players = names.map((name) => ({ name, tiers: [], answers: [], times: [], points: [], score: 0 }));
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
     for (const p of players) {
       paint([...header(), ...frame([
-        accent(B + `ROUND ${i + 1}/${prompts.length}` + R),
+        gradient(`ROUND ${i + 1}/${prompts.length}`, PALETTES.title),
         '',
         col(213, B + `${p.name.toUpperCase()}, YOU'RE UP` + R),
         dim('everyone else: look away'),
@@ -355,24 +586,23 @@ async function party() {
         dim('press enter when ready'),
       ])]);
       for (;;) { const { k } = await ui.nextKey(); if (k.name === 'return' || k.name === 'enter') break; if (k.name === 'escape') return; }
-      const combo = comboCount(p.tiers);
       const res = await ui.timedInput({
         deadline: Date.now() + ROUND_SECONDS * 1000,
-        render: (state) => roundScreen({ label: 'Party', prompt, i, total: prompts.length, score: p.score, combo, state, playerName: p.name }),
+        render: (state) => roundScreen({ label: 'Party', prompt, i, total: prompts.length, score: p.score, combo: comboCount(p.tiers), state, seconds: ROUND_SECONDS, playerName: p.name }),
         validate: (text) => { const hit = matchAnswer(prompt, text); return hit ? { ok: true, ...hit } : { ok: false, msg: `"${text}" is not on the board` }; },
       });
       if (res.quit) return;
       p.tiers[i] = res.result ? res.result.tier : -1;
       p.answers[i] = res.result ? res.result.display : null;
-      await launch(p.tiers[i], frame(['', col(213, B + p.name + R) + dim(' locked in — answer stays secret until the reveal'), '']));
-      await ui.sleep(500);
+      p.times[i] = res.result ? res.ms : null;
+      await launch(p.tiers[i], frame(['', col(213, B + p.name + R) + dim(' locked in — the answer stays secret until the reveal'), '']));
+      await ui.sleep(300);
     }
-    // reveal
     const counts = new Map();
     for (const p of players) if (p.answers[i]) counts.set(p.answers[i], (counts.get(p.answers[i]) || 0) + 1);
     const valid = players.filter((p) => p.answers[i]).length;
     const rows = players.map((p) => {
-      const sc = scoreRounds(p.tiers)[i];
+      const sc = scoreRounds(p.tiers, p.times)[i];
       const unique = valid >= 2 && p.answers[i] && counts.get(p.answers[i]) === 1 ? UNIQUE_BONUS : 0;
       p.points[i] = sc.total + unique;
       p.score += p.points[i];
@@ -380,10 +610,9 @@ async function party() {
     });
     const standings = players.slice().sort((a, b) => b.score - a.score);
     paint([...header(), ...frame([
-      accent(B + `REVEAL · ROUND ${i + 1}` + R) + dim('  ·  ' + prompt.prompt),
+      gradient(`REVEAL · ROUND ${i + 1}`, PALETTES.title) + dim('  ·  ' + cut(prompt.prompt, 46)),
       dim('─'.repeat(W())),
-      ...rows.map(({ p, sc, unique }) => padEnd(second(cut(p.name, 12)), 14) + padEnd(p.answers[i] ? B + cut(p.answers[i], 18) + R : dim('—'), 20) + padEnd(tierTag(p.tiers[i]), 14)
-        + accent(padStart(`+${p.points[i]}`, 5)) + (unique ? col(46, ` only you +${unique}`) : '') + (sc.combo ? col(208, ` combo +${sc.combo}`) : '')),
+      ...rows.map(({ p, sc, unique }) => revealRow(p.name, p.answers[i], p.tiers[i], p.points[i], { unique, combo: sc.combo, speed: sc.speed })),
       '',
       dim('rare ones: ') + col(201, rareExamples(prompt).join(', ')),
       '',
@@ -393,24 +622,34 @@ async function party() {
     ])]);
     await ui.anyKey();
   }
-  const standings = players.slice().sort((a, b) => b.score - a.score);
-  await podium(standings.map((p) => ({ name: p.name, score: p.score, tiers: p.tiers })), 'Party');
+  await podium(players.slice().sort((a, b) => b.score - a.score), 'Party');
   const me = players[0];
+  const g = { mode: 'party', score: me.score, rounds: me.tiers.map((t, k) => ({ tier: t, answer: me.answers[k], ms: me.times[k] })) };
   recordGame(S, { mode: 'party', tiers: me.tiers, answers: me.answers, score: me.score });
+  S.stardust += stardustFor(me.score, me.tiers);
+  advanceQuests(S, today(), g);
   saveNow();
 }
 
+function revealRow(name, answer, tier, points, { unique = 0, combo = 0, speed = 0, me = false, gone = false } = {}) {
+  return padEnd(me ? B + accent(cut(name, 12)) + R : second(cut(name, 12)), 14) + padEnd(answer ? B + cut(answer, 18) + R : dim(gone ? 'left' : '—'), 20) + padEnd(tierTag(tier), 14)
+    + accent(padStart(`+${points}`, 5)) + (unique ? col(46, ` only one +${unique}`) : '') + (combo ? col(208, ` combo +${combo}`) : '') + (speed ? rgb([120, 255, 200]) + ` quick +${speed}` + R : '');
+}
+
 async function podium(standings, label) {
-  const medals = [220, 250, 172];
-  paint([...header(), ...frame([
-    accent(B + 'FINAL STANDINGS' + R) + dim('  ·  ' + label),
-    dim('─'.repeat(W())),
-    ...standings.map((p, k) => col(medals[k] ?? 244, B + padEnd(`${k + 1}. ${p.name}`, 18) + R) + padStart(accent(String(p.score)), 6) + '  ' + p.tiers.map((t) => col(tierOf(t).color, '██')).join('') + (p.gone ? dim(' (left)') : '')),
-    '',
-    standings[0] ? col(220, B + `${standings[0].name} takes the crown.` + R) : '',
-    '',
-    dim('press any key'),
-  ])]);
+  const medals = [[255, 210, 60], [210, 215, 230], [215, 140, 80]];
+  for (let n = standings.length; n >= 0; n--) {
+    paint([...header(), ...frame([
+      gradient('FINAL STANDINGS', PALETTES.gold) + dim('  ·  ' + label),
+      dim('─'.repeat(W())),
+      ...standings.map((p, k) => (k >= n ? rgb(medals[k] || [150, 150, 150]) + B + padEnd(`${k + 1}. ${p.name}`, 18) + R + padStart(accent(String(p.score)), 6) + '  ' + p.tiers.map((t) => col(tierOf(t).color, '██')).join('') + (p.gone ? dim(' (left)') : '') : '')),
+      '',
+      n === 0 && standings[0] ? gradient(`♛ ${standings[0].name} takes the crown ♛`, PALETTES.gold) : '',
+      '',
+      n === 0 ? dim('press any key') : '',
+    ])]);
+    await ui.sleep(n === 0 ? 0 : 350);
+  }
   await ui.nextKey();
 }
 
@@ -420,9 +659,7 @@ async function hostRoom() {
   if (portIn === null) return;
   const room = createRoom({ port: Number(portIn) || DEFAULT_PORT });
   let port;
-  try { port = await room.listen(); } catch (e) {
-    await message(`Could not open the room: ${e.code === 'EADDRINUSE' ? 'that port is busy' : e.message}`, 'try another port'); return;
-  }
+  try { port = await room.listen(); } catch (e) { return message(`Could not open the room: ${e.code === 'EADDRINUSE' ? 'that port is busy' : e.message}`, 'try another port'); }
   try {
     const conn = await connect(`127.0.0.1:${port}`, { name: S.name, token: room.hostToken });
     await onlineSession(conn, { isHost: true, port });
@@ -430,13 +667,13 @@ async function hostRoom() {
   room.close();
 }
 
-async function joinRoom() {
-  const addr = await ui.ask(header, 'Host address (e.g. 192.168.1.20 or 192.168.1.20:7777):', { initial: S.lastJoin || '', max: 60 });
+async function joinRoom(addrArg) {
+  const addr = addrArg || await ui.ask(header, 'Host address (e.g. 192.168.1.20 or 192.168.1.20:7777):', { initial: S.lastJoin || '', max: 60 });
   if (!addr) return;
   S.lastJoin = addr; saveNow();
   paint([...header(), ...frame([dim(`connecting to ${addr}…`)])]);
   let conn;
-  try { conn = await connect(addr, { name: S.name }); } catch (e) { await message('Could not connect: ' + e.message, 'check the address, and that you are on the same network as the host'); return; }
+  try { conn = await connect(addr, { name: S.name }); } catch (e) { return message('Could not connect: ' + e.message, 'check the address, and that you are on the same network as the host'); }
   try { await onlineSession(conn, { isHost: false }); } catch (e) { await message('Disconnected: ' + e.message); }
 }
 
@@ -449,7 +686,7 @@ async function onlineSession(conn, { isHost, port }) {
   if (firstLobby) lobby = firstLobby.players;
   const addrs = lanAddresses();
   const drawLobby = () => paint([...header(), ...frame([
-    accent(B + (isHost ? 'YOUR ROOM IS OPEN' : 'IN THE LOBBY') + R),
+    gradient(isHost ? 'YOUR ROOM IS OPEN' : 'IN THE LOBBY', PALETTES.title),
     '',
     ...(isHost ? [
       dim('friends on your wifi run:'),
@@ -465,37 +702,38 @@ async function onlineSession(conn, { isHost, port }) {
   const outcome = await new Promise((resolve) => {
     const off = conn.onMessage((m) => {
       if (m.t === 'lobby') { lobby = m.players; drawLobby(); }
-      if (m.t === 'round' || m.t === 'error' || m.t === 'closed') { off(); ui.setKeyHandler(null); resolve(m); }
+      if (m.t === 'round' || m.t === 'error' || m.t === 'closed') { off(); ui.setKeyHandler(null); clearInterval(anim); resolve(m); }
     });
+    const anim = setInterval(drawLobby, 200);
     ui.setKeyHandler((s, k) => {
       if (isHost && (k.name === 'return' || k.name === 'enter')) conn.send({ t: 'start' });
-      if (k.name === 'escape' || s === 'q') { off(); ui.setKeyHandler(null); conn.close(); resolve({ t: 'quit' }); }
+      if (k.name === 'escape' || s === 'q') { off(); clearInterval(anim); ui.setKeyHandler(null); conn.close(); resolve({ t: 'quit' }); }
     });
     drawLobby();
   });
   if (outcome.t === 'quit') return;
   if (outcome.t !== 'round') return message(outcome.msg || 'Room closed.');
 
-  const tiers = [];
-  const answers = [];
+  const tiers = []; const answers = []; const times = [];
   let score = 0;
-  let total = ROUNDS;
   for (;;) {
     const m = await conn.waitFor('round', 'end', 'error');
     if (m.t === 'error') return message(m.msg);
     if (m.t === 'end') {
       await podium(m.standings, 'Online room');
       const mine = m.standings.find((p) => p.name === myName);
-      recordGame(S, { mode: 'online', tiers: mine?.tiers ?? tiers, answers, score: mine?.score ?? score, hosted: isHost });
+      const finalScore = mine?.score ?? score;
+      recordGame(S, { mode: 'online', tiers: mine?.tiers ?? tiers, answers, score: finalScore, hosted: isHost });
+      S.stardust += stardustFor(finalScore, tiers);
+      advanceQuests(S, today(), { mode: 'online', score: finalScore, rounds: tiers.map((t, k) => ({ tier: t, answer: answers[k], ms: times[k] })) });
       saveNow();
       conn.close();
       return;
     }
-    const prompt = { prompt: m.prompt, category: m.category };
-    const combo = comboCount(tiers);
+    const prompt = { prompt: m.prompt, category: m.category, base: m.base ?? undefined };
     const res = await ui.timedInput({
       deadline: Date.now() + m.remaining,
-      render: (state) => roundScreen({ label: 'Online', prompt, i: m.i, total, score, combo, state }),
+      render: (state) => roundScreen({ label: 'Online', prompt, i: m.i, total: ROUNDS, score, combo: comboCount(tiers), state, seconds: ROUND_SECONDS }),
       validate: async (text) => {
         conn.send({ t: 'answer', i: m.i, text });
         const a = await conn.waitFor('answer', 3000);
@@ -507,53 +745,57 @@ async function onlineSession(conn, { isHost, port }) {
     const tier = res.result ? res.result.tier : -1;
     tiers[m.i] = tier;
     answers[m.i] = res.result ? res.result.display : null;
-    const top = frame(['', accent(B + 'OUTLIER' + R) + dim('  ·  online  ·  ') + dim(cut(m.prompt, 50)), '']);
+    times[m.i] = res.result ? res.ms : null;
+    if (res.result && prompt.base != null) discover(S, prompt, res.result.display);
+    const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  online  ·  ') + dim(cut(m.prompt, 50)), '']);
     await launch(tier, top);
     paint([...top, ...frame(['', dim('locked in · waiting for the rest of the crew…')])]);
     const rv = await conn.waitFor('reveal', 'error');
     if (rv.t === 'error') return message(rv.msg);
-    const mine = rv.rows.find((r) => r.name === myName);
     score = rv.standings.find((p) => p.name === myName)?.score ?? score;
     paint([...header(), ...frame([
-      accent(B + `REVEAL · ROUND ${rv.i + 1}/${total}` + R) + dim('  ·  ' + cut(rv.prompt, 46)),
+      gradient(`REVEAL · ROUND ${rv.i + 1}/${ROUNDS}`, PALETTES.title) + dim('  ·  ' + cut(rv.prompt, 46)),
       dim('─'.repeat(W())),
-      ...rv.rows.map((r) => padEnd(r.name === myName ? B + accent(cut(r.name, 12)) + R : second(cut(r.name, 12)), 14) + padEnd(r.answer ? B + cut(r.answer, 18) + R : dim(r.gone ? 'left' : '—'), 20) + padEnd(tierTag(r.tier), 14)
-        + accent(padStart(`+${r.points}`, 5)) + (r.unique ? col(46, ` only one +${r.unique}`) : '') + (r.combo ? col(208, ` combo +${r.combo}`) : '')),
+      ...rv.rows.map((r) => revealRow(r.name, r.answer, r.tier, r.points, { unique: r.unique, combo: r.combo, speed: r.speed, me: r.name === myName, gone: r.gone })),
       '',
       dim('rare ones: ') + col(201, rv.examples.join(', ')),
       '',
       dim('standings: ') + rv.standings.map((p, k) => `${k === 0 ? col(220, '♛ ') : ''}${p.name} ${accent(String(p.score))}`).join(dim('  ·  ')),
       '',
-      dim(mine ? 'next round starts automatically' : ''),
+      dim('next round starts automatically'),
     ])]);
   }
 }
 
 // ---------------------------------------------------------------- hangar & stats
+const KINDS = ['ship', 'trail', 'theme', 'title'];
 async function hangar() {
+  let kindIx = 0;
   let start = 0;
   for (;;) {
-    const items = UNLOCKS.map((u) => {
-      const owned = S.unlocked.includes(u.id) || u.test(S);
-      const equipped = S.equipped[u.kind] === u.id;
-      return {
-        label: `${u.kind.padEnd(5)}  ${owned ? u.name : '??? ' + u.name.replace(/[A-Za-z]/g, '·')}${equipped ? '  ✓' : ''}`,
-        hint: owned ? (equipped ? 'equipped' : 'enter to equip') : `locked · ${u.desc}`,
-        value: u, disabled: false, owned,
-      };
-    });
-    const ship = shipOf();
+    const kind = KINDS[kindIx];
+    const ach = UNLOCKS.filter((u) => u.kind === kind).map((u) => ({ id: u.id, name: u.name, owned: S.unlocked.includes(u.id) || u.test(S), how: u.desc, rarity: null }));
+    const crate = CRATE_ITEMS.filter((c) => c.kind === kind).map((c) => ({ id: c.id, name: c.name, owned: S.owned.includes(c.id), how: `found in supply crates (${RARITY[c.rarity].name})`, rarity: c.rarity }));
+    const list = [...ach, ...crate];
+    const items = list.map((it) => ({
+      label: (it.owned ? (it.rarity ? col(RARITY[it.rarity].color, it.name) : it.name) : dim('??? ' + it.name.replace(/[A-Za-z]/g, '·'))) + (S.equipped[kind] === it.id ? rgb([120, 255, 160]) + '  ✓' + R : ''),
+      hint: it.owned ? (S.equipped[kind] === it.id ? 'equipped' : 'enter to equip') : it.how,
+      value: it,
+    }));
+    items.push({ label: dim(`◀ ▶  switch tab (${KINDS.map((k, n) => (n === kindIx ? k.toUpperCase() : k)).join(' · ')})`), value: '__tab' });
+    const preview = shipOf();
     const pick = await ui.select(() => [...header(), ...frame([
-      accent(B + 'HANGAR' + R) + dim(`  ·  ${S.unlocked.length}/${UNLOCKS.length} unlocked`),
+      gradient('HANGAR', PALETTES.title) + dim(`  ·  ${kind}s  ·  ${list.filter((x) => x.owned).length}/${list.length} owned`),
       '',
-      ...ship.art.map((l) => '   ' + col(ship.color ?? ui.getTheme().second, B + l + R)),
+      ...preview.art.map((l) => '   ' + rgb(preview.rgb) + B + l + R),
       '',
-    ])], items, { start });
+    ])], items, { start, footer: 'arrows move · enter equip · tab / ◀ ▶ switch category · esc back' });
     if (!pick) return;
+    if (pick.value === '__tab') { kindIx = (kindIx + 1) % KINDS.length; start = 0; continue; }
     start = items.indexOf(pick);
-    if (!pick.owned) continue;
-    S.equipped[pick.value.kind] = pick.value.id;
-    if (pick.value.kind === 'theme') ui.setTheme(pick.value.id);
+    if (!pick.value.owned) continue;
+    S.equipped[kind] = pick.value.id;
+    if (kind === 'theme') ui.setTheme(pick.value.id);
     saveNow();
   }
 }
@@ -562,10 +804,10 @@ async function stats() {
   const lvl = levelFor(S.xp);
   const max = Math.max(1, ...S.tierCounts, S.misses);
   paint([...header(), ...frame([
-    accent(B + 'FLIGHT LOG' + R),
+    gradient('FLIGHT LOG', PALETTES.title),
     '',
-    `games ${B}${S.games}${R}   best ${B}${S.best}${R}   level ${B}${lvl}${R} ${dim(`(${S.xp} xp, next at ${xpForLevel(lvl + 1)})`)}`,
-    `daily streak ${B}${currentStreak(S, localDate())}${R}   best streak ${B}${S.bestStreak}${R}   dailies ${B}${Object.keys(S.daily).length}${R}`,
+    `games ${B}${S.games}${R}   best ${B}${S.best}${R}   level ${B}${lvl}${R} ${col(rankFor(lvl).color, rankFor(lvl).name)} ${dim(`(${S.xp} xp${lvl < MAX_LEVEL ? `, next at ${xpForLevel(lvl + 1)}` : ''})`)}`,
+    `daily streak ${B}${currentStreak(S, today())}${R}   best streak ${B}${S.bestStreak}${R}   dailies ${B}${Object.keys(S.daily).length}${R}   campaign ${rgb([255, 210, 60])}★ ${totalStars(S)}${R}`,
     `friends games ${B}${S.partyGames + S.onlineGames}${R}   challenges won ${B}${S.challengesWon}${R}   different answers ${B}${S.answers.length}${R}`,
     '',
     ...TIERS.map((t, k) => padEnd(col(t.color, t.name), 14) + col(t.color, ui.bar(S.tierCounts[k] / max, 30, '█', ' ')) + ' ' + S.tierCounts[k]).reverse(),
@@ -579,19 +821,19 @@ async function stats() {
 async function howTo() {
   const c = countAllPrompts.cached ??= countAllPrompts();
   paint([...header(), ...frame([
-    accent(B + 'HOW TO PLAY' + R),
+    gradient('HOW TO PLAY', PALETTES.title),
     '',
-    `Each launch is ${B}7 prompts${R}, ${B}${ROUND_SECONDS} seconds${R} each. Type any correct answer.`,
-    'The rarer your answer, the higher your ship flies:',
+    `Each launch is ${B}7 prompts${R}, ${B}${ROUND_SECONDS} seconds${R} each. Type any correct answer — the rarer, the higher you fly:`,
+    TIERS.map((t) => col(t.color, B + t.name + R) + dim(` +${t.points}`)).join(dim('  ')),
     '',
-    ...TIERS.map((t) => '  ' + padEnd(col(t.color, B + t.name + R), 16) + dim(`+${t.points}`)),
+    `${rgb([120, 255, 200])}⚡ quick bonus${R} up to +10 for answering fast  ·  ${gradient('combo', PALETTES.fire)} for The Moon+ in a row`,
+    `Wrong answers cost nothing. With friends, an answer nobody else gave earns +${UNIQUE_BONUS}.`,
+    `${rgb([120, 220, 255])}Scanner${R} (tab) hints a rare answer · ${rgb([255, 190, 90])}Overtime${R} (ctrl-o) adds 10s · Unlimited & Campaign only`,
     '',
-    `Wrong answers don't cost anything — keep guessing until time runs out.`,
-    `Land ${TIERS[COMBO_FROM].name} or higher in a row for combo bonuses (+10, +20, +30…).`,
-    `With friends, an answer nobody else gave earns +${UNIQUE_BONUS}.`,
+    `${B}Campaign${R}: ${TOTAL_MISSIONS} missions in ${SECTORS.length} sectors, each with its own rule. Earn up to 3 stars per mission.`,
+    `${B}Progress${R}: ${MAX_LEVEL} levels and 11 ranks · ${stardust(0).replace(' 0', '')} stardust buys supply crates · 3 daily quests · the codex logs every answer you find.`,
     '',
-    dim(`Daily: everyone gets the same 7 prompts each day. Unlimited: endless random launches.`),
-    dim(`${c.total.toLocaleString()} different prompts (${c.wordTotal.toLocaleString()} word puzzles from the SCOWL word lists).`),
+    dim(`${c.total.toLocaleString()} different prompts (${c.wordTotal.toLocaleString()} word puzzles from the SCOWL word lists) · v${VERSION}`),
     '',
     dim('press any key'),
   ])]);
@@ -602,7 +844,7 @@ async function howTo() {
 async function ensureName(argName) {
   if (argName) { S.name = argName.slice(0, 14); saveNow(); }
   while (!S.name) {
-    const n = await ui.ask(() => [...header(), ...frame([accent(B + 'WELCOME, PILOT' + R), dim('your callsign is shown to friends and on challenge codes'), ''])], 'Pick a callsign:', { max: 14, allow: /[\w.-]/ });
+    const n = await ui.ask(() => [...header(), ...frame([gradient('WELCOME, PILOT', PALETTES.title), dim('your callsign is shown to friends and on challenge codes'), ''])], 'Pick a callsign:', { max: 14, allow: /[\w.-]/ });
     if (n === null) ui.quit(0);
     if (n) { S.name = n; saveNow(); }
   }
@@ -615,6 +857,8 @@ export async function main(argv) {
   const cmd = (args[0] || '').toLowerCase();
 
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return printHelp();
+  if (cmd === 'version' || cmd === '--version' || cmd === '-v') return console.log(VERSION);
+  if (cmd === 'update') { const v = await checkForUpdate(S, { force: true }); saveNow(); if (!v) { console.log(`Outlier ${VERSION} is the newest version.`); return; } process.exitCode = runUpdate(); return; }
   if (cmd === 'count') {
     const c = countAllPrompts();
     console.log(`${c.total.toLocaleString()} prompts: ${c.categories} categories, ${c.letters} letter variants, ${c.wordTotal.toLocaleString()} word puzzles`);
@@ -638,60 +882,68 @@ export async function main(argv) {
     return;
   }
   refreshUnlocks(S);
+  todaysQuests(S, today());
   ui.setTheme(S.equipped.theme);
+  checkForUpdate(S).then((v) => { latest = v; saveNow(); });
   ui.startInput();
   ui.clear();
   await ensureName(nameArg);
 
-  const direct = { daily, play: () => unlimited(), unlimited: () => unlimited(), party, host: hostRoom, join: () => joinDirect(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats };
+  const direct = { daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
   if (direct[cmd]) await direct[cmd]();
 
   let start = 0;
   for (;;) {
-    const today = localDate();
-    const dailyDone = S.daily[today];
+    const d = today();
+    const dailyDone = S.daily[d];
+    const q = todaysQuests(S, d);
     const items = [
-      { label: 'Daily Launch', hint: dailyDone ? `#${dayNumber(today)} · ${dailyDone.score} pts · done` : `#${dayNumber(today)} · same prompts for everyone`, value: daily },
-      { label: 'Unlimited', hint: 'endless random launches', value: () => unlimited() },
+      { label: 'Daily Launch', hint: dailyDone ? `#${dayNumber(d)} · ${dailyDone.score} pts · done` : `#${dayNumber(d)} · same prompts for everyone · +25 ✦`, value: daily },
+      { label: 'Campaign', hint: `★ ${totalStars(S)}/${TOTAL_MISSIONS * 3} · ${TOTAL_MISSIONS} missions, 6 sectors`, value: campaign },
+      { label: 'Unlimited', hint: 'endless launches · power-ups on', value: () => unlimited() },
       { label: 'Party', hint: 'friends on one keyboard', value: party },
       { label: 'Host online room', hint: 'friends join from their terminal', value: hostRoom },
-      { label: 'Join online room', hint: S.lastJoin ? `last: ${S.lastJoin}` : 'enter a host address', value: joinRoom },
+      { label: 'Join online room', hint: S.lastJoin ? `last: ${S.lastJoin}` : 'enter a host address', value: () => joinRoom() },
       { label: 'Challenge code', hint: 'play a friend\'s exact prompts', value: () => challengeMenu() },
-      { label: 'Hangar', hint: `${S.unlocked.length}/${UNLOCKS.length} unlockables`, value: hangar },
+      { label: 'Supply crates', hint: S.crates > 0 ? `${S.crates} ready to open!` : `${CRATE_COST} ✦ each`, value: crates },
+      { label: 'Daily quests', hint: `${q.filter((x) => x.done).length}/3 done`, value: questsScreen },
+      { label: 'Hangar', hint: 'ships, trails, themes, titles', value: hangar },
+      { label: 'Codex', hint: 'every answer you\'ve discovered', value: codex },
       { label: 'Flight log', hint: 'your stats', value: stats },
       { label: 'How to play', value: howTo },
+      ...(latest ? [{ label: `Update to v${latest}`, hint: 'installs the newest version, keeps your progress', value: 'update' }] : []),
       { label: 'Quit', value: null },
     ];
-    const pick = await ui.select(header, items, { start });
+    const pick = await ui.select(header, items, { start, animate: 120 });
     if (!pick || !pick.value) break;
     start = items.indexOf(pick);
+    if (pick.value === 'update') {
+      ui.quit(0, '', () => { process.exitCode = runUpdate(); });
+    }
     await pick.value();
   }
   ui.quit(0, dim('see you in orbit. ') + accent('outlier') + dim(' · daily resets at midnight'));
 }
 
-async function joinDirect(addr) {
-  if (!addr) return joinRoom();
-  S.lastJoin = addr; saveNow();
-  let conn;
-  try { conn = await connect(addr, { name: S.name }); } catch (e) { return message('Could not connect: ' + e.message); }
-  try { await onlineSession(conn, { isHost: false }); } catch (e) { await message('Disconnected: ' + e.message); }
-}
-
 function printHelp() {
   console.log(`
-  outlier — name the answer nobody else would
+  outlier ${VERSION} — name the answer nobody else would
 
   outlier                  open the menu
   outlier daily            today's launch (same 7 prompts for everyone)
+  outlier campaign         60 missions across 6 sectors
   outlier play             unlimited random launch
   outlier party            friends on one keyboard
   outlier host             host an online room (friends: outlier join <ip>)
   outlier join <ip[:port]> join a friend's room
   outlier serve [port]     run a dedicated room server (no player)
   outlier challenge <code> play a friend's exact prompts and try to beat them
-  outlier hangar           ships, themes and titles you've unlocked
+  outlier crates           open supply crates
+  outlier quests           today's quests
+  outlier hangar           ships, trails, themes and titles
+  outlier codex            every answer you've discovered
   outlier stats            your flight log
+  outlier update           update to the newest version (progress is kept)
   outlier count            how many prompts exist
 
   --name <callsign>        set your callsign

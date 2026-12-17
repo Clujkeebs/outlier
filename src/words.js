@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
-const LEVEL_TIER = { 10: 0, 20: 1, 35: 2, 40: 3, 50: 3, 55: 4, 60: 4, 70: 5, 80: 5 };
-export const CORE_MAX_LEVEL = 70;   // prompts and examples come from levels <= 70
+// OUTLIER (tier 5) is reserved for SCOWL's rarest level: genuinely obscure words.
+const LEVEL_TIER = { 10: 0, 20: 1, 35: 2, 40: 3, 50: 3, 55: 4, 60: 4, 70: 4, 80: 5 };
+export const CORE_MAX_LEVEL = 70;   // examples come from levels <= 70 (plus a few level-80 outliers)
 export const SEED_MAX_LEVEL = 50;   // puzzles are seeded from reasonably known words
 
 let cache = null;
@@ -133,8 +134,8 @@ export const FAMILIES = {
 export function isGoodPuzzle(counts) {
   const total = counts.reduce((a, b) => a + b, 0);
   const low = counts[0] + counts[1] + counts[2];
-  const high = counts[3] + counts[4] + counts[5];
-  return total >= 10 && total <= 2500 && low >= 2 && high >= 4 && counts[5] >= 1;
+  const common = total - counts[5];
+  return common >= 10 && common <= 2500 && low >= 2 && counts[3] + counts[4] >= 3 && counts[5] >= 1;
 }
 
 export function buildWordPrompt(family, key) {
@@ -146,7 +147,7 @@ export function buildWordPrompt(family, key) {
   for (const e of words) {
     if (!test(e.w)) continue;
     tiers[e.tier].push({ display: e.w, keys: [e.w], core: e.level <= CORE_MAX_LEVEL });
-    if (e.level <= CORE_MAX_LEVEL) counts[e.tier]++;
+    counts[e.tier]++;
   }
   return { id: `w:${family}:${key}`, category: `word:${family}`, prompt: fam.text(key), tiers, counts, exact: true };
 }
@@ -180,7 +181,6 @@ export function countWordPuzzles() {
   for (const [family, fam] of Object.entries(FAMILIES)) {
     const counts = new Map();
     for (const e of words) {
-      if (e.level > CORE_MAX_LEVEL) continue;
       for (const k of fam.keys(e.w)) {
         if (!fam.test(k)(e.w)) continue;
         let c = counts.get(k);

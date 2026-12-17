@@ -23,6 +23,37 @@ export const second = (s) => fg(theme.second) + s + R;
 export const dim = (s) => fg(theme.dim) + s + R;
 export const col = (n, s) => fg(n) + s + R;
 
+// --- rich color: truecolor when the terminal supports it, nearest xterm-256 otherwise
+export const TRUECOLOR = /truecolor|24bit/i.test(process.env.COLORTERM || '') || /iTerm|WezTerm|vscode|ghostty|WarpTerminal/i.test(process.env.TERM_PROGRAM || '');
+const to6 = (v) => (v < 48 ? 0 : v < 115 ? 1 : Math.min(5, Math.floor((v - 35) / 40)));
+export function x256(r, g, b) {
+  const gray = Math.abs(r - g) < 10 && Math.abs(g - b) < 10;
+  if (gray) { if (r < 8) return 16; if (r > 238) return 231; return 232 + Math.round(((r - 8) / 247) * 24); }
+  return 16 + 36 * to6(r) + 6 * to6(g) + to6(b);
+}
+export const rgb = ([r, g, b]) => (TRUECOLOR ? `\x1b[38;2;${r | 0};${g | 0};${b | 0}m` : fg(x256(r, g, b)));
+export const rgbBg = ([r, g, b]) => (TRUECOLOR ? `\x1b[48;2;${r | 0};${g | 0};${b | 0}m` : `\x1b[48;5;${x256(r, g, b)}m`);
+export const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * Math.max(0, Math.min(1, t)));
+// Color a string along a list of [r,g,b] stops. offset shifts the gradient (for shimmer).
+export function gradient(text, stops, offset = 0) {
+  const chars = [...text];
+  const n = Math.max(1, chars.length - 1);
+  return chars.map((ch, i) => {
+    if (ch === ' ') return ch;
+    let t = ((i / n) + offset) % 1;
+    if (t < 0) t += 1;
+    const seg = t * (stops.length - 1);
+    const k = Math.min(stops.length - 2, Math.floor(seg));
+    return rgb(mix(stops[k], stops[k + 1], seg - k)) + ch;
+  }).join('') + R;
+}
+export const PALETTES = {
+  title: [[0, 229, 255], [120, 110, 255], [255, 70, 200], [255, 170, 60], [0, 229, 255]],
+  fire: [[255, 240, 120], [255, 150, 40], [230, 40, 40]],
+  gold: [[255, 250, 200], [255, 200, 40], [200, 120, 0]],
+  rare: [[255, 90, 230], [160, 90, 255], [60, 200, 255]],
+};
+
 export const visLen = (s) => [...s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')].length;
 export const padEnd = (s, n) => s + ' '.repeat(Math.max(0, n - visLen(s)));
 export const padStart = (s, n) => ' '.repeat(Math.max(0, n - visLen(s))) + s;
@@ -113,7 +144,7 @@ export function anyKey(timeoutMs = 0) {
 }
 
 // Arrow-key menu. items: [{ label, hint, value, disabled }]. Returns the item or null.
-export async function select(top, items, { footer = 'arrows/jk move · enter select · esc back', start = 0 } = {}) {
+export async function select(top, items, { footer = 'arrows/jk move · enter select · esc back', start = 0, animate = 0 } = {}) {
   let i = Math.min(start, items.length - 1);
   while (items[i]?.disabled) i = (i + 1) % items.length;
   const labelW = Math.max(...items.map((it) => visLen(it.label))) + 3;
@@ -124,8 +155,11 @@ export async function select(top, items, { footer = 'arrows/jk move · enter sel
       const label = it.disabled ? dim(it.label) : sel ? B + accent(it.label) : it.label;
       return mark + padEnd(label, labelW) + (it.hint ? dim(it.hint) : '');
     });
-    paint([...top(), ...frame(menu), '', ...frame([dim(footer)])]);
+    const draw = () => paint([...top(), ...frame(menu), '', ...frame([dim(footer)])]);
+    draw();
+    const ticker = animate ? setInterval(draw, animate) : null;
     const { s, k } = await nextKey();
+    clearInterval(ticker);
     const move = (d) => { do { i = (i + d + items.length) % items.length; } while (items[i].disabled); };
     if (k.name === 'up' || s === 'k') move(-1);
     else if (k.name === 'down' || s === 'j' || k.name === 'tab') move(1);
@@ -158,22 +192,27 @@ export function ask(top, label, { initial = '', max = 24, allow = /[\w .:\-[\]~+
 // Timed answer input. render({ buf, msg, left, busy, shake }) -> lines.
 // validate(text) -> { ok: true, ... } | { ok: false, msg }  (may be async)
 // Resolves { text, result } | { timedOut: true } | { quit: true }
-export function timedInput({ render, deadline, validate }) {
+export function timedInput({ render, deadline, validate, extraKey = null }) {
   return new Promise((resolve) => {
     let buf = '';
     let msg = '';
+    let hint = '';
     let busy = false;
     let shake = 0;
     let done = false;
-    const draw = () => paint(render({ buf, msg, left: Math.max(0, deadline - Date.now()), busy, shake }));
-    const finish = (r) => { if (done) return; done = true; clearInterval(tick); handler = null; resolve(r); };
+    let end = deadline;
+    const started = Date.now();
+    const api = { addTime: (ms) => { end += ms; }, setHint: (h) => { hint = h; }, setMsg: (m) => { msg = m; } };
+    const draw = () => paint(render({ buf, msg, hint, left: Math.max(0, end - Date.now()), elapsed: Date.now() - started, busy, shake }));
+    const finish = (r) => { if (done) return; done = true; clearInterval(tick); handler = null; resolve({ ...r, ms: Date.now() - started }); };
     const tick = setInterval(() => {
       if (shake > 0) shake--;
-      if (Date.now() >= deadline && !busy) finish({ timedOut: true });
+      if (Date.now() >= end && !busy) finish({ timedOut: true });
       else draw();
-    }, 80);
+    }, 70);
     handler = async (s, k) => {
       if (done || busy) return;
+      if (extraKey && extraKey(s, k, api)) { draw(); return; }
       if (k.name === 'return' || k.name === 'enter') {
         const text = buf.trim();
         if (!text) return;

@@ -33,12 +33,14 @@ function categoryPrompt(r, used) {
 }
 
 // Rounds alternate: category, word, category, word... (word puzzles on 2, 4, 6)
-export function pickPrompts(seed, count = ROUNDS) {
+// kind: 'mix' (default), 'words' or 'cats'
+export function pickPrompts(seed, count = ROUNDS, kind = 'mix') {
   const r = rng(seed);
   const used = new Set();
   const out = [];
   for (let i = 0; i < count; i++) {
-    out.push(i % 2 === 0 ? categoryPrompt(r, used) : randomWordPrompt(r, used));
+    const word = kind === 'words' || (kind === 'mix' && i % 2 === 1);
+    out.push(word ? randomWordPrompt(r, used) : categoryPrompt(r, used));
     used.add(out[i].id);
   }
   return out;

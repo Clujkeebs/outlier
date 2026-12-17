@@ -49,6 +49,7 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
   let round = -1;
   let roundTimer = null;
   let endRoundNow = null;
+  let roundStart = 0;
 
   const sockets = new Set();
   const server = net.createServer((socket) => {
@@ -63,7 +64,7 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
         let name = String(msg.name || 'Pilot').replace(/[^\w .-]/g, '').trim().slice(0, 16) || 'Pilot';
         const taken = new Set([...players.values()].map((p) => p.name.toLowerCase()));
         for (let k = 2; taken.has(name.toLowerCase()); k++) name = `${name.replace(/\d+$/, '')}${k}`;
-        me = { id: nextId++, name, socket, host: msg.token === hostToken || (firstIsHost && ![...players.values()].some((p) => p.host)), tiers: [], answers: [], points: [], score: 0, answered: false, gone: false };
+        me = { id: nextId++, times: [], name, socket, host: msg.token === hostToken || (firstIsHost && ![...players.values()].some((p) => p.host)), tiers: [], answers: [], points: [], score: 0, answered: false, gone: false };
         players.set(me.id, me);
         send(socket, { t: 'welcome', id: me.id, name: me.name, host: me.host, rounds: ROUNDS });
         broadcastLobby();
@@ -96,6 +97,7 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
     const hit = matchAnswer(prompts[round], text);
     if (!hit) return send(p.socket, { t: 'answer', ok: false, msg: `"${text}" is not on the board` });
     p.answered = true;
+    p.times[round] = Date.now() - roundStart;
     p.tiers[round] = hit.tier;
     p.answers[round] = hit.display;
     send(p.socket, { t: 'answer', ok: true, tier: hit.tier, display: hit.display });
@@ -114,8 +116,9 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
     for (round = 0; round < ROUNDS; round++) {
       if (state === 'closed') return;
       state = 'round';
-      for (const p of players.values()) { p.answered = false; p.tiers[round] = -1; p.answers[round] = null; }
-      broadcast({ t: 'round', i: round, prompt: prompts[round].prompt, category: prompts[round].category, remaining: roundMs });
+      for (const p of players.values()) { p.answered = false; p.tiers[round] = -1; p.answers[round] = null; p.times[round] = null; }
+      roundStart = Date.now();
+      broadcast({ t: 'round', i: round, prompt: prompts[round].prompt, category: prompts[round].category, base: prompts[round].base ?? null, remaining: roundMs });
       await new Promise((resolve) => {
         endRoundNow = () => { clearTimeout(roundTimer); endRoundNow = null; resolve(); };
         roundTimer = setTimeout(() => endRoundNow?.(), roundMs + 400);
@@ -128,12 +131,12 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
       const validCount = [...players.values()].filter((p) => p.answers[round]).length;
       const rows = [];
       for (const p of players.values()) {
-        const scored = scoreRounds(p.tiers.slice(0, round + 1))[round];
+        const scored = scoreRounds(p.tiers.slice(0, round + 1), p.times)[round];
         const unique = validCount >= 2 && p.answers[round] && counts.get(p.answers[round]) === 1 ? UNIQUE_BONUS : 0;
         const pts = scored.total + unique;
         p.points[round] = pts;
         p.score += pts;
-        rows.push({ name: p.name, answer: p.answers[round], tier: p.tiers[round], points: pts, combo: scored.combo, unique, gone: p.gone });
+        rows.push({ name: p.name, answer: p.answers[round], tier: p.tiers[round], points: pts, combo: scored.combo, speed: scored.speed, unique, gone: p.gone });
       }
       broadcast({ t: 'reveal', i: round, prompt: prompts[round].prompt, rows, standings: standings(), examples: rareExamples(prompts[round]) });
       await wait(revealMs);

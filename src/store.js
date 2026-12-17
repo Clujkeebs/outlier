@@ -27,7 +27,16 @@ export function freshSave() {
     challengesWon: 0,
     perfectGames: 0,
     unlocked: [],
-    equipped: { ship: 'pod', theme: 'mission', title: 'cadet' },
+    equipped: { ship: 'pod', theme: 'mission', title: 'cadet', trail: 'trail:fire' },
+    stardust: 0,
+    crates: 1,             // a starter crate
+    cratePity: 0,
+    owned: ['trail:fire'], // cosmetics found in crates
+    powerups: { scan: 2, overtime: 1 },
+    codex: {},
+    quests: null,
+    campaign: {},          // mission index -> stars (0-3)
+    lastUpdateCheck: 0,
   };
 }
 
@@ -35,7 +44,8 @@ export function load() {
   try {
     const data = JSON.parse(fs.readFileSync(file(), 'utf8'));
     const base = freshSave();
-    return { ...base, ...data, equipped: { ...base.equipped, ...(data.equipped || {}) } };
+    // Old saves keep working after updates: missing fields come from the defaults.
+    return { ...base, ...data, equipped: { ...base.equipped, ...(data.equipped || {}) }, powerups: { ...base.powerups, ...(data.powerups || {}) } };
   } catch {
     return freshSave();
   }

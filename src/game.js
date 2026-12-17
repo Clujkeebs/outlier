@@ -16,6 +16,8 @@ export const MISS = { name: 'Scrubbed', short: '---', points: 0, color: 240, emo
 export const COMBO_FROM = 3;   // The Moon or higher keeps a combo going
 export const COMBO_STEP = 10;  // +10, +20, +30... per round the combo lasts
 export const UNIQUE_BONUS = 15;
+// Quick answers earn up to +10: full bonus within 3s, nothing after 13s.
+export function speedBonus(ms) { if (ms == null) return 0; const s = ms / 1000; return s <= 3 ? 10 : s >= 13 ? 0 : Math.round((10 * (13 - s)) / 10); }
 
 export function normalize(s) {
   return String(s)
@@ -133,14 +135,15 @@ export function dailySeed(dateStr) { return hash(`outlier-daily-${dateStr}`); }
 
 // --- scoring -----------------------------------------------------------------
 // rounds: array of tier indexes (-1 = miss). Returns per-round points with combo.
-export function scoreRounds(tiers) {
+export function scoreRounds(tiers, times = []) {
   let combo = 0;
-  return tiers.map((t) => {
-    if (t < 0) { combo = 0; return { base: 0, combo: 0, total: 0 }; }
+  return tiers.map((t, i) => {
+    if (t < 0) { combo = 0; return { base: 0, combo: 0, speed: 0, total: 0 }; }
     const base = TIERS[t].points;
     let bonus = 0;
     if (t >= COMBO_FROM) { combo += 1; bonus = combo > 1 ? (combo - 1) * COMBO_STEP : 0; } else combo = 0;
-    return { base, combo: bonus, total: base + bonus };
+    const speed = speedBonus(times[i]);
+    return { base, combo: bonus, speed, total: base + bonus + speed };
   });
 }
 
