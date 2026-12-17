@@ -1,3 +1,4 @@
+import { BANK3 } from './bank3.js';
 import { BANK } from './bank.js';
 
 export const ROUNDS = 7;
@@ -83,7 +84,7 @@ export function indexFor(prompt) {
 
 // Prompts kept in the file for history but left out of play: too niche for a party game.
 const RETIRED = new Set(['Name a Unix command', 'Name a git command', 'Name a programming language', 'Name a Shakespeare play', 'Name a constellation', 'Name a moon in our solar system', 'Name a word that rhymes with "cat"']);
-export const PROMPTS = BANK.filter((e) => !RETIRED.has(e[1])).map(parseEntry);
+export const PROMPTS = [...BANK, ...BANK3].filter((e) => !RETIRED.has(e[1])).map(parseEntry);
 
 // Sound-alike key: catches spelling mistakes that edit distance alone misses
 // ("nite" ~ "night", "foto" ~ "photo", "brocolli" ~ "broccoli").

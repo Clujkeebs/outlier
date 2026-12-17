@@ -78,7 +78,7 @@ Already have Node? `npx github:Clujkeebs/outlier` plays instantly, or `npm insta
 
 `outlier count` prints the exact numbers.
 
-- **Hand-written "Name a ___" categories**: pop culture (movies, shows, games, music, athletes, brands, fast food), everyday things, food, animals, places, sports and more, each with six rarity tiers, in [`src/bank.js`](src/bank.js), [`src/bank2.js`](src/bank2.js) and [`src/bank3.js`](src/bank3.js).
+- **Hand-written "Name a ___" categories**: pop culture (movies, shows, games, music, athletes, brands, fast food), everyday things, food, animals, places, sports and more, each with six rarity tiers, in [`src/bank.js`](src/bank.js) and [`src/bank3.js`](src/bank3.js).
 - **Letter variants** of those ("Name a rapper that starts with K").
 - **Word Lab puzzles** generated from the [SCOWL](http://wordlist.aspell.net/) English word lists, ranked by how common each word is. Only in Word Lab.
 
