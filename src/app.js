@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   TIERS, MISS, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, COMBO_FROM, PROMPTS, matchAnswer, scoreRounds, tierOf, shareText,
-  encodeChallenge, decodeChallenge, rareExamples, setWordCheck, localDate, dayNumber, dailySeed, speedBonus, normalize,
+  encodeChallenge, decodeChallenge, rareExamples, parseEntry, setWordCheck, localDate, dayNumber, dailySeed, speedBonus, normalize,
 } from './game.js';
 import { pickPrompts, countAllPrompts } from './prompts.js';
 import { dictionary } from './words.js';
@@ -14,7 +14,7 @@ import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, curre
 import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
 import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
 import { VERSION, autoUpdate, updateCommand } from './update.js';
-import { serverUrl, submitDaily, fetchDaily, judgeAnswer } from './world.js';
+import { serverUrl, submitDaily, fetchDaily, judgeAnswer, fetchFresh } from './world.js';
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
@@ -48,6 +48,19 @@ function freshSeed(kind = 'cats', count = ROUNDS) {
     if (n < bestSeen) { best = seed; bestSeen = n; }
   }
   return best;
+}
+// Swap a few rounds for brand-new AI-made questions (never repeats: the server skips what you've seen).
+async function mixFresh(prompts, n = 3) {
+  const fresh = [];
+  for (const q of await fetchFresh(S, n)) {
+    try { const p = parseEntry([q.category, q.prompt, q.spec], `ai:${q.id}`); p.id = `ai:${q.id}`; p.base = null; p.fresh = q.id; fresh.push(p); } catch {}
+  }
+  if (!fresh.length) return prompts;
+  const out = [...prompts];
+  const slots = [1, 3, 5, 6, 2].slice(0, fresh.length);
+  fresh.forEach((p, k) => { out[slots[k]] = p; });
+  S.aiSeen = [...(S.aiSeen || []), ...fresh.map((p) => p.fresh)].slice(-3000);
+  return out;
 }
 function markSeen(prompts) {
   const keep = Math.max(20, Math.floor(PROMPTS.length * 0.7));
@@ -499,7 +512,7 @@ async function daily() {
 async function unlimited(seedIn = null, challenge = null) {
   const seed = seedIn ?? freshSeed();
   const label = challenge ? `vs ${challenge.name}` : 'Unlimited';
-  const run = await playRounds({ label, prompts: pickPrompts(seed), powerups: !challenge });
+  const run = await playRounds({ label, prompts: challenge ? pickPrompts(seed) : await mixFresh(pickPrompts(seed)), powerups: !challenge });
   if (!run) return;
   let extraLines = [];
   let won = false;
@@ -508,7 +521,7 @@ async function unlimited(seedIn = null, challenge = null) {
     const verdict = run.score > challenge.score ? gradient(' YOU WIN ', PALETTES.gold) : run.score === challenge.score ? col(220, B + 'TIE' + R) : col(196, B + `${challenge.name.toUpperCase()} WINS` + R);
     extraLines = ['', verdict + dim(`  ·  you ${run.score} vs ${challenge.name} ${challenge.score}`)];
   }
-  await results({ label, run, mode: challenge ? 'challenge' : 'unlimited', seed, extraLines, recordOpts: { won } });
+  await results({ label, run, mode: challenge ? 'challenge' : 'unlimited', seed: run.prompts.some((p) => p.fresh) ? null : seed, extraLines, recordOpts: { won } });
 }
 
 
@@ -863,7 +876,7 @@ async function party() {
     if (!names.some((x) => x.toLowerCase() === n.toLowerCase())) names.push(n);
     if (names.length >= 8) break;
   }
-  const prompts = pickPrompts(freshSeed());
+  const prompts = await mixFresh(pickPrompts(freshSeed()));
   markSeen(prompts);
   const players = names.map((name) => ({ name, tiers: [], answers: [], times: [], points: [], score: 0 }));
   for (let i = 0; i < prompts.length; i++) {

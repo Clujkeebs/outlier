@@ -128,6 +128,78 @@ async function judge(prompt, answer) {
   return p;
 }
 
+// ---------------------------------------------------------------- AI question factory
+// Keeps generating fresh "Name a ___" questions with tiered answers and stores them, so the
+// pool grows every hour. Players fetch a handful each game.
+const AIQ_FILE = path.join(DATA_DIR, 'aiq.json');
+let aiq = [];
+try { aiq = JSON.parse(fs.readFileSync(AIQ_FILE, 'utf8')); } catch {}
+const aiqKeys = new Set(aiq.map((q) => q.prompt.toLowerCase()));
+const THEMES = ['TikTok and internet culture', 'memes', 'video games', 'Nintendo', 'Pokémon', 'Marvel and DC', 'Star Wars', 'Disney and Pixar', 'anime', 'cartoons', 'Netflix shows', 'reality TV', 'sitcoms', '2000s nostalgia', '90s nostalgia', 'rappers and hip hop', 'pop stars', 'rock bands', 'K-pop', 'country music', 'movies', 'horror movies', 'NBA', 'NFL', 'soccer', 'MLB', 'Olympics', 'WWE', 'fast food', 'snacks and candy', 'drinks and soda', 'breakfast', 'desserts', 'cooking and kitchen', 'grocery store', 'cars and car brands', 'fashion and clothing brands', 'sneakers', 'makeup and beauty', 'tech and gadgets', 'apps and websites', 'YouTubers and streamers', 'celebrities', 'school life', 'jobs', 'household items', 'holidays', 'Christmas', 'Halloween', 'sports equipment', 'board games and toys', 'animals', 'pets', 'ocean life', 'bugs', 'dinosaurs', 'space', 'weather', 'body and health', 'US states and cities', 'countries', 'landmarks and travel', 'languages', 'history', 'mythology', 'superpowers and fantasy', 'Harry Potter', 'Minecraft', 'Fortnite', 'Roblox', 'emoji', 'slang', 'things that are a color', 'things at a party', 'things in a backpack', 'things at the beach', 'things in a bathroom', 'gym and fitness', 'music instruments', 'dance', 'art', 'books', 'money and shopping'];
+const GEN_SYS = `You write questions for a party game. Each question is "Name a ___" (or "Name something ___") that anyone aged 13-30 could answer, with MANY valid answers. Players score more for rarer valid answers.
+For each question give the answers split into exactly 6 tiers by how many players would say them: tier 1 the 3-6 most obvious answers, tier 2 next 5-8, tier 3 next 6-10, tier 4 next 8-12, tier 5 next 8-15 rare-but-recognisable answers, tier 6 deep cuts (8-20). Only real, verifiable answers. 45+ answers per question. Short answers (1-4 words), no commas inside an answer; give alternate spellings or nicknames with "|" (e.g. "lebron james|lebron").
+Avoid questions that need spelling or letter tricks. Mainstream, fun, varied.
+Reply ONLY with JSON: {"questions":[{"category":"one word theme","prompt":"Name a ...","tiers":[["a","b"],["..."],["..."],["..."],["..."],["..."]]}]}`;
+const tidy = (a) => String(a).toLowerCase().replace(/[,/]/g, ' ').replace(/[^\w '&.|-]/g, '').replace(/\s+/g, ' ').trim();
+// For questions about named things (movies, songs, players...), drop rarer answers with no
+// Wikipedia page: that removes invented titles. Real answers missing here still pass the judge.
+const NAMED = /\b(movie|film|show|series|song|album|band|singer|rapper|artist|player|athlete|team|game|character|book|novel|author|actor|actress|youtuber|streamer|celebrity|brand|company|city|cities|anime|cartoon|villain|hero|superhero|painting|sculpture|meme|poem|rapper|musician|pokemon|car)/i;
+async function wikiExists(names) {
+  const found = new Set();
+  const variants = (a) => { const t = a.split('|')[0]; const title = t.replace(/\b\w/g, (c) => c.toUpperCase()); const sent = t[0].toUpperCase() + t.slice(1); return [...new Set([title, sent])]; };
+  for (let i = 0; i < names.length; i += 20) {
+    const chunk = names.slice(i, i + 20);
+    const titles = chunk.flatMap(variants);
+    try {
+      const u = `https://en.wikipedia.org/w/api.php?action=query&format=json&redirects=1&titles=${encodeURIComponent(titles.join('|'))}`;
+      const j = await (await fetch(u, { headers: UA, signal: AbortSignal.timeout(5000) })).json();
+      const ok = new Set();
+      for (const pg of Object.values(j.query?.pages || {})) if (!('missing' in pg)) ok.add(pg.title.toLowerCase());
+      for (const n of j.query?.normalized || []) if (ok.has(n.to.toLowerCase())) ok.add(n.from.toLowerCase());
+      for (const r of j.query?.redirects || []) if (ok.has(r.to.toLowerCase())) ok.add(r.from.toLowerCase());
+      for (const a of chunk) if (variants(a).some((v) => ok.has(v.toLowerCase()))) found.add(a);
+    } catch { chunk.forEach((a) => found.add(a)); }
+  }
+  return found;
+}
+async function generateBatch() {
+  if (!GROQ || aiq.length >= 20000) return;
+  const theme = THEMES[Math.floor(Math.random() * THEMES.length)];
+  const avoid = aiq.filter((q) => q.theme === theme).map((q) => q.prompt).slice(-40);
+  const user = `Theme: ${theme}. Write 4 new questions.${avoid.length ? ' Do not repeat these:\n' + avoid.join('\n') : ''}`;
+  for (const model of ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']) {
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST', signal: AbortSignal.timeout(60000),
+        headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model, temperature: 0.9, max_tokens: 8000, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GEN_SYS }, { role: 'user', content: user }] }),
+      });
+      if (!r.ok) continue;
+      const out = JSON.parse((await r.json()).choices[0].message.content);
+      let added = 0;
+      for (const q of out.questions || []) {
+        const prompt = String(q.prompt || '').trim().replace(/\?$/, '');
+        if (!/^name /i.test(prompt) || prompt.length > 90 || aiqKeys.has(prompt.toLowerCase())) continue;
+        if (!Array.isArray(q.tiers) || q.tiers.length !== 6) continue;
+        const seen = new Set();
+        const tiers = q.tiers.map((t) => (Array.isArray(t) ? t : []).map(tidy).filter((a) => { const k = a.split('|')[0]; if (!k || k.length > 40 || seen.has(k)) return false; seen.add(k); return true; }));
+        if (NAMED.test(prompt)) {
+          const rare = [...tiers[3], ...tiers[4], ...tiers[5]];
+          const ok = await wikiExists(rare);
+          for (const k of [3, 4, 5]) tiers[k] = tiers[k].filter((a) => ok.has(a));
+        }
+        if (tiers.some((t) => t.length < 2) || tiers.flat().length < 30) continue;
+        aiq.push({ id: `ai${aiq.length}`, theme, category: tidy(q.category || theme).split(' ')[0] || 'misc', prompt, spec: tiers.map((t) => t.join(', ')).join(' / '), at: Date.now() });
+        aiqKeys.add(prompt.toLowerCase()); added++;
+      }
+      if (added) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
+      return added;
+    } catch {}
+  }
+}
+if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 30000).unref(); }
+export { generateBatch };
+
 const clean = (s, n) => String(s ?? '').toLowerCase().replace(/[^\w '&.-]/g, '').trim().slice(0, n);
 
 function send(res, code, body) {
@@ -144,6 +216,14 @@ const server = http.createServer((req, res) => {
   if (m && req.method === 'GET') {
     if (!isDate(m[1])) return send(res, 400, { error: 'bad date' });
     return send(res, 200, board(load(m[1]), clean(url.searchParams.get('id'), 40)));
+  }
+  if (url.pathname === '/api/fresh' && req.method === 'GET') {
+    const n = Math.max(1, Math.min(20, Number(url.searchParams.get('n')) || 7));
+    const skip = new Set(String(url.searchParams.get('skip') || '').split(',').slice(0, 2000));
+    const pool = aiq.filter((q) => !skip.has(q.id));
+    const pick = [];
+    while (pick.length < n && pool.length) pick.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+    return send(res, 200, { total: aiq.length, questions: pick.map(({ id, category, prompt, spec }) => ({ id, category, prompt, spec })) });
   }
   if (url.pathname === '/api/judge' && req.method === 'POST') {
     let body = '';

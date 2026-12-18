@@ -1,6 +1,6 @@
 {
   "name": "outlier-game",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "A terminal word game: name the answer nobody else would. Daily, unlimited, party and online modes with unlockables.",
   "type": "module",
   "bin": { "outlier": "bin/outlier.js" },

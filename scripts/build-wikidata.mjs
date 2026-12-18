@@ -180,6 +180,7 @@ const BAD_CAR = /[()]|\bgeneration\b|\bgen\.|\b(type|mark) \w+$/i;
 // Youth, reserve and B sides are not what anyone means by "played for".
 const BAD_TEAM = /\bunder-\d|\bU-?\d\d\b|\byouth\b|\breserves?\b|\bII$| B$|\bamateur\b|\bolympic\b|\bacademy\b|\bschool\b|\bcollege\b|\buniversity\b/i;
 function cleanLabel(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+const goodSubject = (s) => !!s && s.length <= 90 && !/^(Q\d+|L\d+|P\d+)$|\b(list of|discography|filmography)\b/i.test(s) && /[A-Za-z0-9]/.test(s);
 function goodLabel(s) { return !!s && s.length <= 60 && !BAD_LABEL.test(s) && normalize(s).length >= 1 && /[A-Za-z0-9]/.test(s); }
 
 // ---------------------------------------------------------------- question building
@@ -202,7 +203,7 @@ function addFamily(key, category, prompt) {
 // answers: iterable of { id, label, sl }. Returns true when the question was kept.
 function addQuestion(famKey, subject, answersIn, { famous, human = false, weight = 0, famousNeeded = FAMOUS_NEEDED, minA = 0 }) {
   const fam = FAMS.get(famKey);
-  if (!fam || !wanted(famKey) || !subject || subject.length > 90 || BAD_LABEL.test(subject)) return false;
+  if (!fam || !wanted(famKey) || !goodSubject(subject)) return false;
   const seen = new Set(); const out = [];
   const answers = [...answersIn].filter((a) => a.sl >= minA && goodLabel(a.label)).sort((x, y) => y.sl - x.sl || (x.id < y.id ? -1 : 1));
   const subjectKey = normalize(subject);
@@ -225,7 +226,7 @@ function addGrouped(famKey, groups, meta, opts) {
   if (!wanted(famKey)) return;
   for (const [sid, m] of groups) {
     const s = meta.get(sid);
-    if (!s || s.sl < (opts.minSubject || 0) || !goodLabel(s.label)) continue;
+    if (!s || s.sl < (opts.minSubject || 0) || !goodSubject(s.label)) continue;
     if (opts.subjectOk && !opts.subjectOk(s, sid)) continue;
     const text = opts.text ? opts.text(s, sid) : s.label;
     if (!text) continue;
@@ -749,7 +750,7 @@ const SUBJECT_FAMILIES = [
 // Grouped families from one query each: answers carry their country as ?s.
 const GROUPED_FAMILIES = [
   { key: 'country-cities', category: 'places', prompt: (s) => `Name a city in ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { ${CITY} } ?a wdt:P1082 ?pop . FILTER(?pop >= 30000) ?a wikibase:sitelinks ?asl . FILTER(?asl >= 15) ?a wdt:P17 ?s . ${enLabel('a', 'al')} }`, famous: 50 },
-  { key: 'country-dishes', category: 'food', prompt: (s) => `Name a food or dish from ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { { ?a wdt:P31 ?at } UNION { ?a wdt:P279 ?at } VALUES ?at { ${DISH} } ?a wikibase:sitelinks ?asl . FILTER(?asl >= 3) ?a wdt:P495 ?s . ${enLabel('a', 'al')} }`, famous: 15 },
+  { key: 'country-dishes', category: 'food', prompt: (s) => `Name a food or dish from ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { { ?a wdt:P31 ?at } UNION { ?a wdt:P279 ?at } VALUES ?at { ${DISH} } ?a wikibase:sitelinks ?asl . FILTER(?asl >= 3) ?a wdt:P495 ?s . ${enLabel('a', 'al')} }`, famous: 25 },
   { key: 'country-universities', category: 'places', prompt: (s) => `Name a university in ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { wd:Q3918 wd:Q902104 wd:Q875538 wd:Q15936437 } ?a wikibase:sitelinks ?asl . FILTER(?asl >= 20) ?a wdt:P17 ?s . ${enLabel('a', 'al')} }`, famous: 50, minSubject: 100 },
   { key: 'country-landmarks', category: 'places', prompt: (s) => `Name a famous landmark in ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { ${LANDMARK} } ?a wikibase:sitelinks ?asl . FILTER(?asl >= 25) ?a wdt:P17 ?s . ${enLabel('a', 'al')} }`, famous: 50, minSubject: 100 },
   { key: 'country-companies', category: 'brands', prompt: (s) => `Name a company from ${s}`, query: `SELECT DISTINCT ?s ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { ${COMPANY} } ?a wikibase:sitelinks ?asl . FILTER(?asl >= 20) ?a wdt:P17 ?s . ${enLabel('a', 'al')} }`, famous: 50, minSubject: 100 },

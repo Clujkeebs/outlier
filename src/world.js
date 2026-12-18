@@ -42,3 +42,14 @@ export async function judgeAnswer(prompt, answer) {
     return res.ok ? await res.json() : null;
   } catch { return null; }
 }
+
+// Fresh AI-made questions from the server's growing pool, skipping ones this player has seen.
+export async function fetchFresh(save, n = 3) {
+  const base = serverUrl();
+  if (!base) return [];
+  try {
+    const skip = (save.aiSeen || []).slice(-1500).join(',');
+    const res = await fetch(`${base}/api/fresh?n=${n}&skip=${encodeURIComponent(skip)}`, { signal: AbortSignal.timeout(2500) });
+    return res.ok ? (await res.json()).questions || [] : [];
+  } catch { return []; }
+}

@@ -56,7 +56,7 @@ export function levenshtein(a, b) {
   return d[a.length][b.length];
 }
 
-function parseEntry([category, prompt, spec], id) {
+export function parseEntry([category, prompt, spec], id) {
   const seen = new Set();
   const tiers = spec.split(' / ').map((chunk) =>
     chunk.split(',').map((a) => a.trim()).filter(Boolean).map((a) => {
