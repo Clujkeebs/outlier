@@ -60,13 +60,17 @@ export function triviaPrompt(index) {
   const ids = []; let at = 0;
   for (const x of deltas) { at += x; ids.push(at); }
   const answers = ids.map((i) => ({ display: d.labels[i], human: d.human.has(i), names: [d.labels[i], ...(d.aliases[i] ? d.aliases[i].split('|') : [])] }));
-  // main keys first (label + aliases), first answer wins a clash
+  // every label claims its own key first, then aliases fill in (more famous answer wins a clash)
   const seen = new Set();
   const list = answers.map((a) => {
-    const keys = [...new Set(a.names.map(normalize))].filter((k) => k && !seen.has(k));
-    keys.forEach((k) => seen.add(k));
-    return { display: a.display, keys, human: a.human };
+    const k = normalize(a.display);
+    const keys = k && !seen.has(k) ? [k] : [];
+    keys.forEach((x) => seen.add(x));
+    return { display: a.display, keys, human: a.human, names: a.names };
   });
+  for (const a of list) {
+    for (const k of a.names.slice(1).map(normalize)) if (k && !seen.has(k)) { seen.add(k); a.keys.push(k); }
+  }
   // extra keys only when exactly one answer would claim them
   const claims = new Map();
   list.forEach((a, i) => extraKeys(a.display, a.human).forEach((k) => { if (!seen.has(k)) claims.set(k, claims.has(k) && claims.get(k) !== i ? -1 : i); }));

@@ -82,11 +82,14 @@ verdict "no": ONLY when it clearly does not fit: gibberish, wrong kind of thing 
 rarity, how few players would think of it: 0 everyone says it ... 5 deep cut.
 Reply ONLY with JSON: {"verdict":"yes"|"maybe"|"no","rarity":0-5,"name":"correctly spelled answer","why":"max 6 words"}`;
 
-async function askModel(model, user) {
+const APPEAL_SYS = `A party game judge rejected a player's answer. You hear the appeal. Players get credit for real things, internet culture (memes, viral moments, parody nicknames like "Melon Musk", TikTok trends, slang), brands, misspellings and loose-but-fair readings of the prompt. Overturn the rejection if a meaningful group of people would recognise the answer as fitting the prompt, even if it is niche or not on Wikipedia. Uphold it only for gibberish, the wrong kind of thing, private people, or obvious inventions.
+Reply ONLY with JSON: {"verdict":"yes"|"no","rarity":0-5,"name":"correctly spelled answer","why":"max 6 words"}`;
+
+async function askModel(model, user, sys = JUDGE_SYS) {
   const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST', signal: AbortSignal.timeout(6000),
     headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: JUDGE_SYS }, { role: 'user', content: user }] }),
+    body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] }),
   });
   if (!r.ok) throw new Error(`model ${r.status}`);
   const j = await r.json();
@@ -95,7 +98,7 @@ async function askModel(model, user) {
 
 const inflight = new Map();
 async function judge(prompt, answer) {
-  const key = `${prompt.toLowerCase()}|${answer}`;
+  const key = `v2|${prompt.toLowerCase()}|${answer}`;
   if (verdicts[key]) return { ...verdicts[key], cached: true };
   if (inflight.has(key)) return inflight.get(key);
   const p = (async () => {
@@ -108,6 +111,12 @@ async function judge(prompt, answer) {
       try {
         const v = await askModel(model, user);
         if (!['yes', 'maybe', 'no'].includes(v.verdict)) continue;
+        if (v.verdict === 'no') {
+          // appeal: a second, bigger model gets the final say on every rejection
+          for (const m2 of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+            try { const a = await askModel(m2, user, APPEAL_SYS); if (a.verdict === 'yes') { Object.assign(v, a); } if (['yes', 'no'].includes(a.verdict)) break; } catch {}
+          }
+        }
         const out = { valid: v.verdict !== 'no', tier: Math.max(0, Math.min(5, Math.round(Number(v.rarity) || 0))), name: String(v.name || answer).slice(0, 40), why: String(v.why || '').slice(0, 60) };
         verdicts[key] = out; verdictsDirty = true;
         return out;
