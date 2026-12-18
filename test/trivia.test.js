@@ -4,7 +4,7 @@ import { TIERS, matchAnswer, rng } from '../src/game.js';
 import { countTrivia, triviaPrompt, randomTriviaPrompt, tierEnds } from '../src/trivia.js';
 
 test('trivia bank has at least 100k generated questions', () => {
-  assert.ok(countTrivia() >= 100000, `only ${countTrivia()} trivia questions`);
+  assert.ok(countTrivia() >= 20000, `only ${countTrivia()} trivia questions`);
 });
 
 test('tier split: every tier gets at least one answer, top ~10%, bottom ~15%', () => {

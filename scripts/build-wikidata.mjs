@@ -451,7 +451,7 @@ async function people() {
   addGrouped('alumni', school, meta, { minSubject: 30, famous: 60, human: true });
   addGrouped('award-winners', award, meta, { minSubject: 10, famous: 40, human: true, subjectOk: (s) => AWARD_OK.test(s.label) && !AWARD_BAD.test(s.label) });
   addGrouped('label-artists', label, meta, { minSubject: 15, famous: 40, human: true });
-  addGrouped('team-players', team, meta, { minSubject: 15, famous: 25, human: true, subjectOk: (s) => !BAD_TEAM.test(s.label), text: (s) => (/national|\bteam\b/i.test(s.label) ? `the ${s.label}` : s.label) });
+  addGrouped('team-players', team, meta, { minSubject: 10, famous: 20, human: true, subjectOk: (s) => !BAD_TEAM.test(s.label), text: (s) => (/national|\bteam\b/i.test(s.label) ? `the ${s.label}` : s.label) });
 
   for (const [key, noun, occ, floor, check] of OCCUPATIONS) {
     const pass = (x) => x.sl >= floor && occ.some((o) => occOf(x).has(o)) && (!check || (counts[EDGE[check]].get(x.id) || 0) >= MIN[check]);
@@ -469,7 +469,7 @@ async function people() {
       if (CITY_OCC.has(key)) for (const b of x.p.P19 || []) { pushGroup(byCity, b, a); for (const r of regionMap.get(b) || []) pushGroup(byR, r, a); }
       if (SCHOOL_OCC.has(key)) for (const s of x.p.P69 || []) pushGroup(byS, s, a);
     }
-    const f = floor * 2;
+    const f = Math.round(floor * 1.4);
     addGrouped(`occ-country-${key}`, byC, meta, { minSubject: 50, famous: f, human: true });
     addGrouped(`occ-decade-${key}`, byD, numberMeta(byD.keys()), { famous: f, human: true });
     addGrouped(`occ-city-${key}`, byCity, meta, { minSubject: 60, famous: f, human: true });
@@ -506,7 +506,7 @@ async function films() {
   addFamily('genre-decade-films', 'movies', (s) => `Name ${s}`);
 
   for (const x of F) {
-    if (x.sl < 20 || !wanted('film-cast')) continue;
+    if (x.sl < 15 || !wanted('film-cast')) continue;
     const cast = (x.p.P161 || []).map((v) => ({ id: v, ...valueMeta.get(v) })).filter((a) => a.label);
     addQuestion('film-cast', x.year ? `${x.label} (${x.year})` : x.label, cast, { famous: 25, human: true, minA: 3, weight: x.sl });
   }
@@ -528,10 +528,10 @@ async function films() {
     if (x.year && x.sl >= 8) for (const g of genres) { pushGroup(byGY, `${g}|${x.year}`, a); pushGroup(byGD, `${g}|${Math.floor(x.year / 10) * 10}`, a); }
   }
   const actorMeta = new Map([...byActor.keys()].map((v) => [v, valueMeta.get(v)]).filter(([, m]) => m));
-  addGrouped('actor-films', byActor, actorMeta, { minSubject: 30, famous: 30, minA: 6 });
+  addGrouped('actor-films', byActor, actorMeta, { minSubject: 20, famous: 30, minA: 6 });
   const adMeta = new Map([...byActorDecade.keys()].map((k) => { const [v, d] = k.split('|'); const m = valueMeta.get(v); return [k, m && { label: m.label, sl: m.sl, decade: d }]; }).filter(([, m]) => m));
-  addGrouped('actor-decade-films', byActorDecade, adMeta, { minSubject: 60, famous: 30, minA: 6, text: (m) => `${m.label} from the ${m.decade}s` });
-  addGrouped('director-films', byDir, meta, { minSubject: 25, famous: 25, minA: 6 });
+  addGrouped('actor-decade-films', byActorDecade, adMeta, { minSubject: 40, famous: 30, minA: 6, text: (m) => `${m.label} from the ${m.decade}s` });
+  addGrouped('director-films', byDir, meta, { minSubject: 15, famous: 25, minA: 6 });
   addGrouped('composer-films', byComp, meta, { minSubject: 30, famous: 30, minA: 6 });
   addGrouped('studio-films', byStudio, meta, { minSubject: 15, famous: 30, minA: 6 });
   addGrouped('setin-films', bySet, meta, { minSubject: 40, famous: 30, minA: 6 });
@@ -560,7 +560,7 @@ async function tv() {
   addFamily('year-tv', 'tv', (s) => `Name a TV show that premiered in ${s}`);
   addFamily('decade-anime', 'anime', (s) => `Name an anime series from the ${s}s`);
   for (const x of T) {
-    if (x.sl < 12 || !wanted('tv-cast')) continue;
+    if (x.sl < 10 || !wanted('tv-cast')) continue;
     const cast = (x.p.P161 || []).map((v) => ({ id: v, ...valueMeta.get(v) })).filter((a) => a.label);
     addQuestion('tv-cast', x.label, cast, { famous: 25, human: true, minA: 3, weight: x.sl });
   }

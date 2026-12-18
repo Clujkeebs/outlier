@@ -192,7 +192,7 @@ async function wikiFast(prompt, answer) {
       const hit = (g) => g.some((k) => new RegExp(`\\b${k}`).test(desc));
       if (!(any ? groups.some(hit) : groups.every(hit))) continue;
       const views = Object.values(pg.pageviews || {}).reduce((x, y) => x + (y || 0), 0);
-      const tier = views > 600000 ? 1 : views > 150000 ? 2 : views > 40000 ? 3 : views > 8000 ? 4 : 5;
+      const tier = views > 250000 ? 1 : views > 60000 ? 2 : views > 15000 ? 3 : views > 3000 ? 4 : 5;
       return { valid: true, tier, name: pg.title.replace(/ \(.*\)$/, ''), why: String(pg.description).slice(0, 60), via: 'wiki' };
     }
   } catch {}
