@@ -156,42 +156,64 @@ async function launch(tier, top, pts = null) {
 }
 
 // ---------------------------------------------------------------- one round
+const KIND_ICON = { places: '🌍', food: '🍕', animals: '🐾', music: '🎵', movies: '🎬', tv: '📺', sports: '🏀', games: '🎮', people: '⭐', things: '📦', science: '🔬', nature: '🌿', brands: '🏷️', letters: '🔤', culture: '🔥', misc: '✦', superheroes: '🦸', anime: '🍥', internet: '📱', tech: '💻', toys: '🧸', art: '🎨' };
+const SPIN = ['◐', '◓', '◑', '◒'];
 function roundScreen({ label, prompt, i, total, score, combo, state, seconds, playerName, powerups, rule }) {
   const w = W();
+  const now = Date.now();
   const tot = seconds * 1000;
   const frac = Math.max(0, Math.min(1, state.left / tot));
   const secs = (state.left / 1000).toFixed(1);
+  const urgent = state.left < 5000;
+  const blink = urgent && (now >> 8) % 2;
   const kind = prompt.category.startsWith('word') ? 'word puzzle' : prompt.category;
-  const fuseW = w - 14;
+  const icon = KIND_ICON[kind] || KIND_ICON[kind.split(' ')[0]] || '✦';
+  // fuse
+  const fuseW = w - 12;
   const lit = Math.round(frac * fuseW);
-  const fuseColor = ui.mix([230, 40, 40], [60, 230, 120], frac);
-  const spark = (Date.now() >> 6) % 2 ? '✸' : '✶';
+  const fuseColor = urgent ? (blink ? [255, 60, 60] : [255, 150, 60]) : ui.mix([230, 40, 40], [60, 230, 120], frac);
+  const spark = (now >> 6) % 2 ? '✸' : '✶';
   const fuse = rgb(fuseColor) + '━'.repeat(lit) + R + rgb([255, 240, 150]) + B + (lit > 0 ? spark : ' ') + R + dim('┄'.repeat(Math.max(0, fuseW - lit)));
   const quick = speedBonus(state.elapsed);
-  const wrapped = wrap(prompt.prompt, w - 6);
-  const shakeIn = ' '.repeat(state.shake % 2 ? 2 : 0);
-  const pw = powerups
-    ? dim('  ·  ') + rgb([120, 220, 255]) + `tab scanner ×${S.powerups.scan || 0}` + R + dim(' · ') + rgb([255, 190, 90]) + `ctrl-o overtime ×${S.powerups.overtime || 0}` + R
-    : '';
+  // round pips: one dot per round, filled up to this one
+  const pips = Array.from({ length: total }, (_, k) => (k < i ? accent('●') : k === i ? rgb([255, 240, 150]) + B + '◉' + R : dim('○'))).join(' ');
   const ruleText = rule === 'noPad' ? col(196, 'Launchpad scores 0') : rule === 'elite' ? col(201, 'The Moon+ only') : rule === 'sudden' ? col(196, 'sudden death') : '';
+  // the question, centered and bold inside a glowing box
+  const qLines = wrap(prompt.prompt, w - 8);
+  const glow = urgent ? 196 : 45 + (Math.floor(now / 400) % 6);
+  const qBox = box(['', ...qLines.map((l) => ui.center(B + l + R, w - 4)), ''], w, glow);
+  // input field
+  const shakeIn = ' '.repeat(state.shake % 2 ? 2 : 0);
+  const fieldW = w - 4;
+  const caret = state.busy ? rgb([120, 220, 255]) + ' ' + SPIN[(now >> 7) % 4] + ' checking…' + R : accent((now >> 9) % 2 ? '▌' : ' ');
+  const typed = state.buf ? B + state.buf + R : dim('type an answer, the rarer the better');
+  const fieldColor = state.msg && !state.good ? 196 : state.good ? 46 : 244;
+  const field = [
+    col(fieldColor, '┌' + '─'.repeat(fieldW) + '┐'),
+    col(fieldColor, '│') + padEnd(' ' + accent('❯ ') + (state.buf ? typed + caret : (state.busy ? caret : accent('▌') + typed)), fieldW) + col(fieldColor, '│'),
+    col(fieldColor, '└' + '─'.repeat(fieldW) + '┘'),
+  ].map((l) => shakeIn + l);
+  const feedback = state.msg
+    ? shakeIn + (state.good ? col(46, '✓ ' + state.msg) : col(196, '✗ ' + state.msg) + dim('  · try another'))
+    : state.hint ? rgb([120, 220, 255]) + '◎ ' + state.hint + R : '';
+  const chips = TIERS.map((t) => col(t.color, '▮') + dim(` ${t.points}`)).join(' ');
+  const pw = powerups ? rgb([120, 220, 255]) + `tab scan ×${S.powerups.scan || 0}` + R + dim(' · ') + rgb([255, 190, 90]) + `ctrl-o +time ×${S.powerups.overtime || 0}` + R + dim(' · ') : '';
   return frame([
     '',
-    padEnd(gradient('OUTLIER', PALETTES.title, Date.now() / 3000) + dim('  ·  ') + second(label) + (ruleText ? dim('  ·  ') + ruleText : ''), w - 26) + padStart(dim(`round ${i + 1}/${total}  ·  `) + accent(B + `${score} pts` + R), 26),
-    gradient('─'.repeat(w), PALETTES.title, Date.now() / 5000),
+    padEnd(gradient('OUTLIER', PALETTES.title, now / 3000) + dim('  ·  ') + second(label) + (ruleText ? dim('  ·  ') + ruleText : ''), w - 22) + padStart(accent(B + `${score}` + R) + dim(' pts'), 22),
+    padEnd(pips, w - 22) + padStart(combo > 1 ? gradient(`🔥 combo ×${combo}`, PALETTES.fire) : dim(`round ${i + 1} of ${total}`), 22),
     '',
-    (playerName ? col(213, B + playerName + R) + dim(' is up  ·  ') : '') + dim(kind),
-    ...box(wrapped.map((l) => B + l + R), w),
+    (playerName ? col(213, B + playerName + R) + dim(' is up  ·  ') : '') + icon + ' ' + second(kind.toUpperCase()),
+    ...qBox,
     '',
-    rgb(fuseColor) + '⏱ ' + R + fuse + ' ' + rgb(fuseColor) + B + padStart(secs + 's', 6) + R,
-    quick > 0 ? rgb([120, 255, 200]) + `⚡ quick bonus +${quick}` + R : dim('⚡ quick bonus gone — rarity is all that counts now'),
+    rgb(fuseColor) + (blink ? B : '') + padStart(secs, 5) + 's ' + R + fuse,
+    quick > 0 ? rgb([120, 255, 200]) + `   ⚡ +${quick} speed bonus` + R + dim(' · fades as the fuse burns') : dim('   ⚡ speed bonus gone · only rarity counts now'),
     '',
-    shakeIn + accent('❯ ') + B + state.buf + R + (state.busy ? dim(' …') : accent('▌')),
-    state.msg ? shakeIn + col(196, '✗ ' + state.msg) + dim('  · keep trying') : state.hint ? rgb([120, 220, 255]) + '◎ ' + state.hint + R : '',
+    ...field,
+    feedback,
     '',
-    legend(),
-    combo > 1 ? gradient(`🔥 combo ×${combo}`, PALETTES.fire) + dim(` · land ${TIERS[COMBO_FROM].name}+ to keep it burning`) : dim(`land ${TIERS[COMBO_FROM].name}+ twice in a row to start a combo`),
-    '',
-    dim('enter submit · retry wrong answers · esc quit') + pw,
+    chips + dim('   ·   ') + dim(combo > 1 ? `land ${TIERS[COMBO_FROM].name}+ to keep it burning` : `${TIERS[COMBO_FROM].name}+ twice = combo`),
+    dim('enter submit · esc quit · ') + pw + dim('wrong answers cost nothing'),
   ]);
 }
 
