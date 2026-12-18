@@ -71,19 +71,35 @@ export function frame(lines) {
   return lines.map((l) => left + l);
 }
 
+// Every screen sits on a full-window night-sky gradient (no bare terminal black), the way
+// Mini Poker fills its table. Resets inside a line fall back to that row's background.
+const PLAIN = process.env.OUTLIER_PLAIN === '1' || process.env.NO_COLOR != null;
+export const SKY = { top: [22, 22, 48], bottom: [7, 8, 16] };
+export const rowBg = (y, h) => rgbBg(mix(SKY.top, SKY.bottom, y / Math.max(1, h - 1)));
 export function paint(lines) {
   const h = rows();
   const body = lines.slice(0, h - 1);
-  out.write('\x1b[H' + body.map((l) => l + R + '\x1b[K').join('\n') + '\n\x1b[J');
+  if (PLAIN) { out.write('\x1b[H' + body.map((l) => l + R + '\x1b[K').join('\n') + '\n\x1b[J'); return; }
+  const outRows = [];
+  for (let y = 0; y < h - 1; y++) {
+    const bg = rowBg(y, h);
+    const l = body[y] ?? '';
+    outRows.push(bg + l.split(R).join(R + bg) + bg + '\x1b[K');
+  }
+  out.write('\x1b[H' + outRows.join('\n') + R + '\n\x1b[K');
 }
+export const PANEL = [26, 30, 60];
 export function clear() { out.write('\x1b[2J\x1b[H'); }
 
-export function box(lines, w, color = null) {
+// panel: fill the inside with a solid color (an [r,g,b]) so it reads as a card, not an outline.
+export function box(lines, w, color = null, panel = null) {
   const c = (s) => (color == null ? accent(s) : col(color, s));
   const inner = w - 2;
+  const fill = panel && !PLAIN ? rgbBg(panel) : '';
+  const body = (l) => (fill ? fill + padEnd(' ' + l.split(R).join(R + fill), inner) + R : padEnd(' ' + l, inner));
   return [
     c('╭' + '─'.repeat(inner) + '╮'),
-    ...lines.map((l) => c('│') + padEnd(' ' + l, inner) + c('│')),
+    ...lines.map((l) => c('│') + body(l) + c('│')),
     c('╰' + '─'.repeat(inner) + '╯'),
   ];
 }

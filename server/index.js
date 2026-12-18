@@ -130,12 +130,83 @@ async function askModel(model, user, sys = JUDGE_SYS) {
   return JSON.parse(j.choices[0].message.content);
 }
 
+// ---- Wikipedia fast path: no AI call. Accepts an answer when Wikipedia has a page whose
+// title matches it (typos allowed) and whose short description fits the question's topic.
+const STOP = new Set('name a an the famous popular type types of kind some something that is are past present or and in on for you your from with who which one'.split(' '));
+const TOPIC = {
+  creature: ['fish', 'species', 'marine', 'shark', 'crab', 'whale', 'mollusc', 'octopus', 'animal', 'jellyfish'],
+  animal: ['species', 'mammal', 'bird', 'fish', 'reptile', 'animal', 'insect', 'amphibian', 'breed'],
+  singer: ['singer', 'musician', 'rapper', 'songwriter', 'band', 'vocalist'], rapper: ['rapper', 'hip hop', 'hip-hop'],
+  city: ['city', 'town', 'capital', 'municipality', 'metropolis'], country: ['country', 'sovereign', 'nation'],
+  show: ['television', 'series', 'sitcom', 'show'], tv: ['television', 'series'], movie: ['film'], film: ['film'],
+  game: ['video game', 'game'], profession: ['occupation', 'profession', 'job', 'person who'], job: ['occupation', 'profession', 'job'],
+  color: ['color', 'colour', 'shade', 'hue'], fruit: ['fruit', 'berry', 'citrus'], vegetable: ['vegetable'],
+  dance: ['dance'], meme: ['meme', 'internet', 'viral', 'phenomenon'], car: ['automobile', 'car', 'automaker', 'manufacturer'],
+  brand: ['brand', 'company', 'manufacturer', 'corporation'], youtuber: ['youtuber', 'youtube'], candy: ['candy', 'confection', 'chocolate', 'sweet', 'lollipop'],
+  instrument: ['instrument'], seasoning: ['spice', 'seasoning', 'herb', 'condiment', 'blend'], spice: ['spice', 'herb', 'seasoning', 'condiment'],
+  herb: ['herb', 'spice'], player: ['player', 'basketball', 'footballer', 'athlete', 'baseball', 'quarterback'], athlete: ['athlete', 'player', 'olympic', 'boxer', 'racing driver'],
+  team: ['team', 'club', 'franchise'], superhero: ['superhero', 'character', 'comics'], hero: ['superhero', 'character'], villain: ['villain', 'character', 'supervillain'],
+  character: ['character', 'fictional'], chain: ['restaurant', 'chain', 'fast food', 'company'], restaurant: ['restaurant', 'chain'], sport: ['sport', 'game'],
+  breed: ['breed'], dog: ['dog'], cat: ['cat'], nba: ['basketball'], nfl: ['american football'], mlb: ['baseball'], nhl: ['ice hockey'], marvel: ['marvel'], dc: ['dc comics'], disney: ['disney'], pixar: ['pixar'], anime: ['anime', 'manga'], food: ['food', 'dish', 'cuisine'], dish: ['dish', 'food', 'cuisine'],
+  drink: ['drink', 'beverage', 'soft drink', 'cocktail', 'soda'], artist: ['artist', 'painter', 'sculptor', 'singer', 'rapper', 'musician'], actor: ['actor', 'actress'],
+  band: ['band', 'group'], song: ['song', 'single'], album: ['album'], book: ['novel', 'book'], author: ['author', 'writer', 'novelist'], anime: ['anime', 'manga'],
+  topping: ['fruit', 'vegetable', 'cheese', 'meat', 'food', 'sausage', 'mushroom', 'spread', 'sauce'], app: ['app', 'application', 'software', 'service', 'platform'],
+  website: ['website', 'platform', 'service'], pokemon: ['pokémon', 'pokemon'], wrestler: ['wrestler'], driver: ['racing driver', 'driver'], tree: ['tree', 'species'], flower: ['flower', 'plant', 'species'],
+};
+// Each topic word of the prompt is a group of acceptable description words. "NBA player" needs
+// both groups (basketball AND player); "spice or seasoning" needs either.
+function topicGroups(prompt) {
+  const words = normWord(prompt).split(' ').filter((w) => w && !STOP.has(w));
+  const groups = [];
+  for (const w of words) {
+    const sg = w.replace(/ies$/, 'y').replace(/(?<!s)s$/, '');
+    const g = TOPIC[sg] || TOPIC[w];
+    if (g) groups.push([...new Set([...g, sg])]);
+  }
+  if (!groups.length) groups.push(words.filter((w) => w.length >= 3));
+  return { groups, any: / or /i.test(prompt) };
+}
+const skeleton = (s) => s.replace(/[aeiouy ]/g, '').replace(/(.)\1+/g, '$1');
+function titleClose(t, a) {
+  if (t === a) return true;
+  if (lev(t, a) <= Math.max(1, Math.floor(a.length / 5))) return true;
+  if (a.length >= 4 && t.startsWith(a) && t.length - a.length <= 3) return true; // rickroll -> rickrolling
+  if (a.length >= 4 && (t.endsWith(' ' + a) || t.startsWith(a + ' '))) return true; // corgi -> welsh corgi
+  const st = skeleton(t), sa = skeleton(a); // sound-alike: billy eyelash -> billie eilish, giraf -> giraffe
+  return sa.length >= 3 && st === sa && lev(t, a) <= Math.max(2, Math.floor(a.length / 3));
+}
+const normWord = (s) => String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\([^)]*\)/g, ' ').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+function lev(a, b) { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b.length; j++) d[0][j] = j; for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[a.length][b.length]; }
+async function wikiFast(prompt, answer) {
+  try {
+    const u = `https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrlimit=4&gsrsearch=${encodeURIComponent(answer)}&prop=description|pageviews&pvipdays=30`;
+    const j = await (await fetch(u, { headers: UA, signal: AbortSignal.timeout(2500) })).json();
+    const pages = Object.values(j.query?.pages || {}).sort((a, b) => a.index - b.index);
+    const { groups, any } = topicGroups(prompt);
+    const a = normWord(answer).replace(/^the /, '');
+    for (const pg of pages) {
+      const t = normWord(pg.title).replace(/^the /, '');
+      if (!titleClose(t, a)) continue;
+      const desc = normWord(pg.description || '');
+      if (!desc || /same term|disambiguation|^list of/.test(desc)) continue;
+      const hit = (g) => g.some((k) => new RegExp(`\\b${k}`).test(desc));
+      if (!(any ? groups.some(hit) : groups.every(hit))) continue;
+      const views = Object.values(pg.pageviews || {}).reduce((x, y) => x + (y || 0), 0);
+      const tier = views > 600000 ? 1 : views > 150000 ? 2 : views > 40000 ? 3 : views > 8000 ? 4 : 5;
+      return { valid: true, tier, name: pg.title.replace(/ \(.*\)$/, ''), why: String(pg.description).slice(0, 60), via: 'wiki' };
+    }
+  } catch {}
+  return null;
+}
+
 const inflight = new Map();
 async function judge(prompt, answer) {
   const key = `v2|${prompt.toLowerCase()}|${answer}`;
   if (verdicts[key]) return { ...verdicts[key], cached: true };
   if (inflight.has(key)) return inflight.get(key);
   const p = (async () => {
+    const fast = await wikiFast(prompt, answer);
+    if (fast) { verdicts[key] = fast; verdictsDirty = true; return fast; }
     if (!GROQ) return null;
     const topic = prompt.replace(/^name (a|an|the|some)?\s*/i, '').replace(/\b(famous|popular|well[- ]known|type of|kind of)\b/gi, '').trim();
     const [a, b] = await Promise.all([wikiContext(`${answer} ${topic}`), wikiContext(answer)]);

@@ -18,6 +18,7 @@ import { serverUrl, submitDaily, fetchDaily, judgeAnswer, fetchFresh, fetchRarit
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
+import { bigText } from './bigtext.js';
 
 const { accent, second, dim, col, B, R, frame, paint, box, center, padEnd, padStart, cut, gradient, PALETTES, rgb } = ui;
 let S = load();
@@ -197,9 +198,44 @@ async function launch(tier, top, pts = null) {
   } finally { ui.animEnd(); }
 }
 
+// ---------------------------------------------------------------- big tier banner
+const TIER_STOPS = [
+  [[150, 150, 165], [235, 235, 245], [150, 150, 165]],
+  [[70, 160, 255], [170, 230, 255], [70, 160, 255]],
+  [[40, 210, 150], [180, 255, 210], [40, 210, 150]],
+  [[255, 200, 60], [255, 250, 210], [255, 200, 60]],
+  [[150, 80, 255], [255, 120, 230], [150, 80, 255]],
+  [[255, 90, 230], [160, 90, 255], [60, 200, 255], [255, 90, 230]],
+];
+const BANNER = ['LAUNCHPAD', 'STRATOSPHERE', 'LOW ORBIT', 'THE MOON', 'DEEP SPACE', 'OUTLIER!'];
+// rows: how many rows to show (slam-in), t: shimmer phase
+function tierBanner(tier, { rows = 5, t = Date.now() / 900 } = {}) {
+  const w = W();
+  const text = tier < 0 ? 'SCRUBBED' : BANNER[tier];
+  const stops = tier < 0 ? [[200, 40, 40], [255, 110, 80], [200, 40, 40]] : TIER_STOPS[tier];
+  const big = bigText(text, w);
+  return big.map((r, k) => (k < rows ? ui.center(gradient(r, stops, t + k * 0.04), w) : ''));
+}
+// The slam: banner drops in row by row with a flash, then the points count up.
+async function stamp(tier, top, pts) {
+  ui.animStart();
+  try {
+    const w = W();
+    const line = (n) => (tier < 0 ? '' : ui.center(accent(B + `+${n}` + R) + dim(' points'), w));
+    for (let r = 1; r <= 5; r++) { paint([...top, '', ...frame(tierBanner(tier, { rows: r })), '', line(0)]); await ui.asleep(28); }
+    const steps = 10;
+    for (let f = 1; f <= steps; f++) {
+      const n = Math.round((pts * f) / steps);
+      paint([...top, '', ...frame(tierBanner(tier, { t: f / 8 })), '', line(n)]);
+      await ui.asleep(tier >= 4 ? 45 : 30);
+    }
+  } finally { ui.animEnd(); }
+}
+
 // ---------------------------------------------------------------- one round
 const KIND_ICON = { places: '🌍', food: '🍕', animals: '🐾', music: '🎵', movies: '🎬', tv: '📺', sports: '🏀', games: '🎮', people: '⭐', things: '📦', science: '🔬', nature: '🌿', brands: '🏷️', letters: '🔤', culture: '🔥', misc: '✦', superheroes: '🦸', anime: '🍥', internet: '📱', tech: '💻', toys: '🧸', art: '🎨' };
 const SPIN = ['◐', '◓', '◑', '◒'];
+let shownScore = 0;
 function roundScreen({ label, prompt, i, total, score, combo, state, seconds, playerName, powerups, rule }) {
   const w = W();
   const now = Date.now();
@@ -221,18 +257,23 @@ function roundScreen({ label, prompt, i, total, score, combo, state, seconds, pl
   const pips = Array.from({ length: total }, (_, k) => (k < i ? accent('●') : k === i ? rgb([255, 240, 150]) + B + '◉' + R : dim('○'))).join(' ');
   const ruleText = rule === 'noPad' ? col(196, 'Launchpad scores 0') : rule === 'elite' ? col(201, 'The Moon+ only') : rule === 'sudden' ? col(196, 'sudden death') : '';
   // the question, centered and bold inside a glowing box
-  const qLines = wrap(prompt.prompt, w - 8);
+  const shownChars = Math.floor(state.elapsed / 14); // typewriter intro
+  const qText = shownChars >= prompt.prompt.length ? prompt.prompt : prompt.prompt.slice(0, shownChars) + '▌';
+  const qLines = wrap(qText, w - 8);
+  if (shownScore > score || i === 0 && state.elapsed < 100) shownScore = Math.min(shownScore, score);
+  shownScore += Math.ceil((score - shownScore) / 3);
   const glow = urgent ? 196 : 45 + (Math.floor(now / 400) % 6);
-  const qBox = box(['', ...qLines.map((l) => ui.center(B + l + R, w - 4)), ''], w, glow);
+  const qBox = box(['', ...qLines.map((l) => ui.center(B + l + R, w - 4)), ''], w, glow, urgent ? [60, 18, 30] : ui.PANEL);
   // input field
   const shakeIn = ' '.repeat(state.shake % 2 ? 2 : 0);
   const fieldW = w - 4;
   const caret = state.busy ? rgb([120, 220, 255]) + ' ' + SPIN[(now >> 7) % 4] + ' checking…' + R : accent((now >> 9) % 2 ? '▌' : ' ');
   const typed = state.buf ? B + state.buf + R : dim('type an answer, the rarer the better');
   const fieldColor = state.msg && !state.good ? 196 : state.good ? 46 : 244;
+  const fieldFill = process.env.OUTLIER_PLAIN === '1' ? '' : ui.rgbBg(state.msg && !state.good && state.shake ? [70, 18, 26] : [14, 16, 32]);
   const field = [
     col(fieldColor, '┌' + '─'.repeat(fieldW) + '┐'),
-    col(fieldColor, '│') + padEnd(' ' + accent('❯ ') + (state.buf ? typed + caret : (state.busy ? caret : accent('▌') + typed)), fieldW) + col(fieldColor, '│'),
+    col(fieldColor, '│') + fieldFill + padEnd((' ' + accent('❯ ') + (state.buf ? typed + caret : (state.busy ? caret : accent('▌') + typed))).split(R).join(R + fieldFill), fieldW) + R + col(fieldColor, '│'),
     col(fieldColor, '└' + '─'.repeat(fieldW) + '┘'),
   ].map((l) => shakeIn + l);
   const feedback = state.msg
@@ -242,7 +283,7 @@ function roundScreen({ label, prompt, i, total, score, combo, state, seconds, pl
   const pw = powerups ? rgb([120, 220, 255]) + `tab scan ×${S.powerups.scan || 0}` + R + dim(' · ') + rgb([255, 190, 90]) + `ctrl-o +time ×${S.powerups.overtime || 0}` + R + dim(' · ') : '';
   return frame([
     '',
-    padEnd(gradient('OUTLIER', PALETTES.title, now / 3000) + dim('  ·  ') + second(label) + (ruleText ? dim('  ·  ') + ruleText : ''), w - 22) + padStart(accent(B + `${score}` + R) + dim(' pts'), 22),
+    padEnd(gradient('OUTLIER', PALETTES.title, now / 3000) + dim('  ·  ') + second(label) + (ruleText ? dim('  ·  ') + ruleText : ''), w - 22) + padStart((shownScore < score ? rgb([255, 250, 170]) + B + `${shownScore}` + R : accent(B + `${score}` + R)) + dim(' pts'), 22),
     padEnd(pips, w - 22) + padStart(combo > 1 ? gradient(`🔥 combo ×${combo}`, PALETTES.fire) : dim(`round ${i + 1} of ${total}`), 22),
     '',
     (playerName ? col(213, B + playerName + R) + dim(' is up  ·  ') : '') + icon + ' ' + second(kind.toUpperCase()),
@@ -355,10 +396,11 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     score += pts.total;
     const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
     await launch(tier, top, pts.total);
+    await stamp(tier, top, pts.total);
     const play = playP ? await playP : null;
     const realLine = play && play.n >= 5 ? [frame([rgb([120, 220, 255]) + `   👥 ${play.pct}% of ${play.n} players said this` + R + (L ? dim('  ·  rarity set by real players') : dim('  ·  rarity is learning from every game'))])[0]] : [];
     const last = i === prompts.length - 1;
-    await ui.autoNext((secs) => [...top, ...answerBoard(prompt, tier, answers[i]), ...realLine, ...revealLines(prompt, tier, answers[i], pts, isNew, typed, last ? `results in ${secs}s` : `next question in ${secs}s`)], tier >= 4 ? 5000 : 4000);
+    await ui.autoNext((secs) => [...top, ...frame(tierBanner(tier)), ...answerBoard(prompt, tier, answers[i]), ...realLine, ...revealLines(prompt, tier, answers[i], pts, isNew, typed, last ? `results in ${secs}s` : `next question in ${secs}s`)], tier >= 4 ? 5000 : 4000);
     if (rule === 'sudden' && tier < 0) { prompts = prompts.slice(0, i + 1); break; }
   }
   return { tiers, answers, times, fresh, score, prompts };
@@ -377,13 +419,13 @@ function answerBoard(prompt, tier, display) {
     let line = '';
     for (const name of pick) {
       const cell = name === display && t === tier ? B + '\x1b[7m' + ` ${name} ` + R : second(name);
-      if (ui.visLen(line + cell) + 20 > w) break;
+      if (ui.visLen(line + cell) + 30 > w) break;
       line += (line ? dim(' · ') : '') + cell;
     }
     const more = list.length > pick.length ? dim(`  +${list.length - pick.length}`) : '';
     rows.push(label + dim(padStart(`+${TIERS[t].points}`, 5)) + '  ' + line + more);
   }
-  return frame(['', gradient('THE BOARD', PALETTES.title) + dim(`  ·  ${prompt.tiers.reduce((n, t) => n + t.length, 0)} answers`), ...rows, '']);
+  return frame(box([gradient('THE BOARD', PALETTES.title) + dim(`  ·  ${prompt.tiers.reduce((n, t) => n + t.length, 0)} answers`), ...rows], w, 238, ui.PANEL));
 }
 
 function revealLines(prompt, tier, display, pts, isNew, typed = null, footer = 'press any key') {
