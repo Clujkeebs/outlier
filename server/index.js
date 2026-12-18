@@ -78,10 +78,11 @@ function budget(model, background) {
   const day = (dayCalls.get(model) || []).filter((c) => now - c.t < 86400000);
   dayCalls.set(model, day);
   if (background && now < cooldownUntil) return false;
-  const cap = RPM[model] || 10;
+  const cap = RPM[model] || (model.startsWith('kilo:') ? 20 : 10);
   if (list.length >= (background ? Math.floor(cap / 2) : cap)) return false;
-  if (day.length >= RPD - 2) return false;
-  if (background && day.filter((c) => c.bg).length >= BG_RPD) return false;
+  const kilo = model.startsWith('kilo:');
+  if (day.length >= (kilo ? 3000 : RPD - 2)) return false;
+  if (background && day.filter((c) => c.bg).length >= (kilo ? 400 : BG_RPD)) return false;
   list.push(now); day.push({ t: now, bg: background });
   return true;
 }
@@ -91,7 +92,7 @@ function note429(model, text) {
   blockedUntil.set(model, Date.now() + Math.max(ms, 30000));
 }
 function hit429(background) { if (!background) cooldownUntil = Date.now() + 60000; }
-const MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+const MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'kilo:kilo-auto/free', 'kilo:nvidia/nemotron-3.5-super-vl:free'];
 // models are tried in order; one out of quota is skipped instantly
 const JUDGE_FILE = path.join(DATA_DIR, 'judge.json');
 let verdicts = {};
@@ -118,17 +119,40 @@ Reply ONLY with JSON: {"verdict":"yes"|"maybe"|"no","rarity":0-5,"name":"correct
 const APPEAL_SYS = `A party game judge rejected a player's answer. You hear the appeal. Players get credit for real things, internet culture (memes, viral moments, parody nicknames like "Melon Musk", TikTok trends, slang), brands, misspellings and loose-but-fair readings of the prompt. Overturn the rejection if a meaningful group of people would recognise the answer as fitting the prompt, even if it is niche or not on Wikipedia. Uphold it only for gibberish, the wrong kind of thing, private people, or obvious inventions.
 Reply ONLY with JSON: {"verdict":"yes"|"no","rarity":0-5,"name":"correctly spelled answer","why":"max 6 words"}`;
 
-async function askModel(model, user, sys = JUDGE_SYS) {
-  if (!budget(model, false)) throw new Error('budget');
-  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(6000),
-    headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] }),
-  });
-  if (!r.ok) { const t = await r.text(); if (r.status === 429) { hit429(false); note429(model, t); } throw new Error(`model ${r.status}`); }
-  const j = await r.json();
-  return JSON.parse(j.choices[0].message.content);
+// One place that talks to a model. "kilo:<id>" models go to Kilo's free gateway (no key needed),
+// everything else to Groq. Kilo is the backup when Groq is out of quota or has no key.
+const KILO_URL = process.env.KILO_URL || 'https://api.kilo.ai/api/openrouter/chat/completions';
+const KILO = 'kilo:kilo-auto/free';
+const KILO_SLOW = 'kilo:nvidia/nemotron-3.5-super-vl:free';
+const isKilo = (m) => m.startsWith('kilo:');
+const usable = (m) => isKilo(m) || !!GROQ;
+function parseJSON(text) {
+  try { return JSON.parse(text); } catch {}
+  const t = String(text || '').replace(/```(json)?/g, '');
+  const m = /\{[\s\S]*\}/.exec(t);
+  if (m) { try { return JSON.parse(m[0]); } catch {} }
+  // cut-off reply: salvage the fields we need
+  const v = /"verdict"\s*:\s*"(yes|maybe|no)"/.exec(t);
+  if (!v) throw new Error('no json');
+  const r = /"rarity"\s*:\s*(\d)/.exec(t), n = /"name"\s*:\s*"([^"]+)"/.exec(t), w = /"why"\s*:\s*"([^"]+)"/.exec(t);
+  return { verdict: v[1], rarity: r ? +r[1] : 2, name: n ? n[1] : undefined, why: w ? w[1] : '' };
 }
+async function llm(model, { sys, user, temperature = 0, maxTokens = 600, timeout = 6000, background = false, effort = null }) {
+  if (!usable(model)) throw new Error('no key');
+  if (!budget(model, background)) throw new Error('budget');
+  const kilo = isKilo(model);
+  const body = { model: kilo ? model.slice(5) : model, temperature, max_tokens: kilo ? Math.max(maxTokens, 4000) : maxTokens, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] };
+  if (!kilo) { body.response_format = { type: 'json_object' }; if (effort) body.reasoning_effort = effort; }
+  const r = await fetch(kilo ? KILO_URL : 'https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal: AbortSignal.timeout(kilo ? timeout + 9000 : timeout),
+    headers: { 'content-type': 'application/json', ...(kilo ? {} : { authorization: `Bearer ${GROQ}` }) },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) { const t = await r.text(); if (r.status === 429) { if (!background && !kilo) hit429(false); note429(model, t); } console.log('llm', model, r.status, t.slice(0, 160)); throw new Error(`model ${r.status}`); }
+  const j = await r.json();
+  try { return parseJSON(j.choices?.[0]?.message?.content); } catch (e) { console.log('llm', model, 'unparsable', j.choices?.[0]?.finish_reason); throw e; }
+}
+const askModel = (model, user, sys = JUDGE_SYS) => llm(model, { sys, user });
 
 // ---- Wikipedia fast path: no AI call. Accepts an answer when Wikipedia has a page whose
 // title matches it (typos allowed) and whose short description fits the question's topic.
@@ -207,7 +231,6 @@ async function judge(prompt, answer) {
   const p = (async () => {
     const fast = await wikiFast(prompt, answer);
     if (fast) { verdicts[key] = fast; verdictsDirty = true; return fast; }
-    if (!GROQ) return null;
     const topic = prompt.replace(/^name (a|an|the|some)?\s*/i, '').replace(/\b(famous|popular|well[- ]known|type of|kind of)\b/gi, '').trim();
     const [a, b] = await Promise.all([wikiContext(`${answer} ${topic}`), wikiContext(answer)]);
     const wiki = [...new Set([...a, ...b])].slice(0, 5);
@@ -218,7 +241,7 @@ async function judge(prompt, answer) {
         if (!['yes', 'maybe', 'no'].includes(v.verdict)) continue;
         if (v.verdict === 'no') {
           // appeal: a second, bigger model gets the final say on every rejection
-          for (const m2 of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+          for (const m2 of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'kilo:nvidia/nemotron-3.5-super-vl:free', 'kilo:kilo-auto/free']) {
             try { const a = await askModel(m2, user, APPEAL_SYS); if (a.verdict === 'yes') { Object.assign(v, a); } if (['yes', 'no'].includes(a.verdict)) break; } catch {}
           }
         }
@@ -274,16 +297,9 @@ async function wikiExists(names) {
 // Quality gate: a second model scores each question; only easy-to-answer, fun ones are kept.
 const GATE_SYS = `Rate party-game questions. For each, score 1-10: could a typical 16-25 year old name 3 valid answers within 10 seconds, and is it fun? 10 = "Name an NBA team", 2 = "Name an Olympic mascot" or anything needing specialist knowledge, oddly specific wording or unclear answers. Reply ONLY JSON: {"scores":[n,...]} in the same order.`;
 async function gate(prompts) {
-  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
-    if (!budget(model, true)) continue;
+  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO]) {
     try {
-      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST', signal: AbortSignal.timeout(30000),
-        headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model, temperature: 0, max_tokens: 1500, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GATE_SYS }, { role: 'user', content: prompts.map((p, i) => `${i + 1}. ${p}`).join('\n') }] }),
-      });
-      if (!r.ok) { if (r.status === 429) note429(model, await r.text()); continue; }
-      const sc = JSON.parse((await r.json()).choices[0].message.content).scores;
+      const sc = (await llm(model, { sys: GATE_SYS, user: prompts.map((p, i) => `${i + 1}. ${p}`).join('\n'), maxTokens: 1500, timeout: 30000, background: true, effort: 'low' })).scores;
       if (Array.isArray(sc) && sc.length === prompts.length) return sc.map(Number);
     } catch {}
   }
@@ -300,27 +316,20 @@ async function sweep() {
   aiq = aiq.filter((q) => q.score == null || q.score >= 7);
   if (aiq.length !== before || todo.length) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
 }
-if (GROQ && !process.env.NO_FACTORY) setInterval(sweep, 120000).unref();
+if (!process.env.NO_FACTORY) setInterval(sweep, 120000).unref();
 
 let genTurn = 0;
 async function generateBatch() {
-  if (!GROQ || aiq.length >= 20000) return;
+  if (aiq.length >= 20000) return;
   const sportsCount = aiq.filter((q) => q.sport).length;
   const pool = sportsCount < 400 && Math.random() < 0.5 ? SPORTS : THEMES;
   const theme = pool[Math.floor(Math.random() * pool.length)];
   const avoid = aiq.filter((q) => q.theme === theme).map((q) => q.prompt).slice(-40);
   const user = `Theme: ${theme}. Write 4 new questions.${avoid.length ? ' Do not repeat these:\n' + avoid.join('\n') : ''}`;
   genTurn++;
-  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'] : ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
-    if (!budget(model, true)) continue;
+  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', KILO_SLOW] : ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO_SLOW]) {
     try {
-      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST', signal: AbortSignal.timeout(60000),
-        headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model, temperature: 0.9, max_tokens: 8000, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GEN_SYS }, { role: 'user', content: user }] }),
-      });
-      if (!r.ok) { const t = await r.text(); if (r.status === 429) note429(model, t); console.log('gen', model, r.status, t.slice(0, 200)); continue; }
-      const out = JSON.parse((await r.json()).choices[0].message.content);
+      const out = await llm(model, { sys: GEN_SYS, user, temperature: 0.9, maxTokens: 8000, timeout: 60000, background: true, effort: 'low' });
       let added = 0;
       const cands = [];
       for (const q of out.questions || []) {
@@ -346,7 +355,7 @@ async function generateBatch() {
     } catch (e) { console.log('gen error', model, e.message); }
   }
 }
-if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 300000).unref(); }
+if (!process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 300000).unref(); }
 export { generateBatch };
 
 // ---------------------------------------------------------------- real-player rarity
@@ -382,7 +391,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/win' || url.pathname === '/install.ps1') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1' }); return res.end(); }
   if (url.pathname === '/' || url.pathname === '/health') {
     const now = Date.now();
-    const ai = Object.fromEntries(Object.keys(RPM).map((m) => [m, { today: (dayCalls.get(m) || []).filter((c) => now - c.t < 86400000).length, blockedMin: Math.max(0, Math.round(((blockedUntil.get(m) || 0) - now) / 60000)) }]));
+    const ai = Object.fromEntries([...Object.keys(RPM), KILO, KILO_SLOW].map((m) => [m, { today: (dayCalls.get(m) || []).filter((c) => now - c.t < 86400000).length, blockedMin: Math.max(0, Math.round(((blockedUntil.get(m) || 0) - now) / 60000)) }]));
     return send(res, 200, { ok: true, game: 'outlier', questions: aiq.length, judged: Object.keys(verdicts).length, ai });
   }
   if (limited(ip)) return send(res, 429, { error: 'slow down' });
