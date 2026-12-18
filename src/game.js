@@ -143,7 +143,7 @@ export function matchAnswer(prompt, input) {
         const sub = words.slice(i, i + len).join(' ');
         if (sub.replace(/ /g, '').length < 4 || FILLER.has(sub)) continue;
         const h = index.get(sub) || index.get(singular(sub));
-        if (h) return { ...h, corrected: true };
+        if (h) return { ...h, corrected: true, partial: true };
       }
     }
     // fix each word on its own, then retry ("brake dancing" -> "break dancing" -> breakdancing)

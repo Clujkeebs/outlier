@@ -249,7 +249,11 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
       deadline: Date.now() + seconds * 1000,
       render: (state) => roundScreen({ label, prompt, i, total: prompts.length, score, combo, state, seconds, powerups, rule }),
       validate: async (text) => {
-        const hit = matchAnswer(prompt, text);
+        let hit = matchAnswer(prompt, text);
+        if (hit?.partial) {
+          const j = await judgeAnswer(prompt.prompt, normalize(text));
+          if (j && j.valid && j.tier > hit.tier) hit = { tier: j.tier, display: j.name.toLowerCase(), ai: true, why: j.why };
+        }
         if (!hit) {
           // Not on our list: ask the AI judge (Wikipedia-grounded) whether it's a real answer.
           const clean0 = normalize(text);

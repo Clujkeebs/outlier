@@ -9,7 +9,8 @@ import { setWordCheck } from './game.js';
 
 // Same autocorrect rule as solo play: real words are never rewritten into other answers.
 setWordCheck((w) => { const e = dictionary().byWord.get(w); return !!e && e.level <= 50; });
-import { matchAnswer, scoreRounds, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, rareExamples } from './game.js';
+import { judgeAnswer } from './world.js';
+import { matchAnswer, normalize, scoreRounds, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, rareExamples } from './game.js';
 
 export const DEFAULT_PORT = 7777;
 const MAX_PLAYERS = 12;
@@ -97,11 +98,28 @@ export function createRoom({ port = DEFAULT_PORT, host = '0.0.0.0', seed = crypt
     broadcast({ t: 'lobby', players: [...players.values()].map((p) => ({ name: p.name, host: p.host })) });
   }
 
-  function handleAnswer(p, msg) {
-    if (state !== 'round' || p.answered || msg.i !== round) return;
+  async function handleAnswer(p, msg) {
+    if (state !== 'round' || p.answered || p.checking || msg.i !== round) return;
     const text = String(msg.text || '').slice(0, 60);
-    const hit = matchAnswer(prompts[round], text);
-    if (!hit) return send(p.socket, { t: 'answer', ok: false, msg: `"${text}" is not on the board` });
+    let hit = matchAnswer(prompts[round], text);
+    if (hit?.partial) {
+      // "zimbabwe dollar" matched "dollar": let the AI rate the specific answer, keep the better tier
+      const r = round; p.checking = true;
+      const j = await judgeAnswer(prompts[r].prompt, normalize(text)).catch(() => null);
+      p.checking = false;
+      if (state !== 'round' || round !== r || p.answered) return;
+      if (j && j.valid && j.tier > hit.tier) hit = { tier: j.tier, display: j.name.toLowerCase() };
+    }
+    if (!hit) {
+      // not on our list: same AI check as solo play (niche, memes, misspellings)
+      const r = round;
+      p.checking = true;
+      const j = await judgeAnswer(prompts[r].prompt, normalize(text)).catch(() => null);
+      p.checking = false;
+      if (state !== 'round' || round !== r || p.answered) return;
+      if (j && j.valid) hit = { tier: j.tier, display: j.name.toLowerCase() };
+      else return send(p.socket, { t: 'answer', ok: false, msg: j ? `"${text}" doesn't count${j.why ? ' · ' + j.why.toLowerCase() : ''}` : `"${text}" is not on the board` });
+    }
     p.answered = true;
     p.times[round] = Date.now() - roundStart;
     p.tiers[round] = hit.tier;

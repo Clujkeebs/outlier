@@ -34,8 +34,11 @@ export function tierEnds(n) {
 }
 
 // Extra keys for a label: the part after a colon ("Breath of the Wild"), the part before it,
-// and for people their surname ("Curry"). Only used when no other answer claims them.
-function extraKeys(label, human) {
+// the name without a club suffix ("Liverpool" for "Liverpool F.C."), without the subject in
+// front ("Corolla" for "Toyota Corolla"), and for people their surname ("Curry").
+// Only used when exactly one answer would claim them.
+const CLUB = /^(fc|cf|fk|sc|ac|as|ss|sv|afc|cd|ca|sk|bk|if|ik) | (fc|afc|cf|sc|bc|fk|sk|bk|ac|if|ik|cd|ssc)$/;
+function extraKeys(label, human, subject) {
   const out = [];
   const colon = label.indexOf(':');
   if (colon > 0) {
@@ -43,6 +46,10 @@ function extraKeys(label, human) {
     if (after.length >= 4) out.push(after);
     if (before.length >= 4) out.push(before);
   }
+  const k = normalize(label);
+  const club = k.replace(CLUB, '').trim();
+  if (club !== k && club.length >= 4) out.push(club);
+  if (subject && k.startsWith(subject + ' ') && k.length - subject.length > 3) out.push(k.slice(subject.length + 1));
   if (human) {
     const words = normalize(label.replace(/\s*\([^)]*\)\s*/g, ' ')).split(' ').filter((w) => !/^(jr|sr|ii|iii|iv)$/.test(w));
     const last = words[words.length - 1];
@@ -73,7 +80,8 @@ export function triviaPrompt(index) {
   }
   // extra keys only when exactly one answer would claim them
   const claims = new Map();
-  list.forEach((a, i) => extraKeys(a.display, a.human).forEach((k) => { if (!seen.has(k)) claims.set(k, claims.has(k) && claims.get(k) !== i ? -1 : i); }));
+  const subj = normalize(subject);
+  list.forEach((a, i) => extraKeys(a.display, a.human, subj).forEach((k) => { if (!seen.has(k)) claims.set(k, claims.has(k) && claims.get(k) !== i ? -1 : i); }));
   for (const [k, i] of claims) if (i >= 0) list[i].keys.push(k);
   const ends = tierEnds(list.length);
   const tiers = ends.map((end, t) => list.slice(t ? ends[t - 1] : 0, end).filter((a) => a.keys.length).map(({ display, keys }) => ({ display, keys })));
