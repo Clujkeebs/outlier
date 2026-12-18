@@ -155,6 +155,7 @@ const aiqKeys = new Set(aiq.map((q) => q.prompt.toLowerCase()));
 const THEMES = ['TikTok and internet culture', 'memes', 'video games', 'Nintendo', 'Pokémon', 'Marvel and DC', 'Star Wars', 'Disney and Pixar', 'anime', 'cartoons', 'Netflix shows', 'reality TV', 'sitcoms', '2000s nostalgia', '90s nostalgia', 'rappers and hip hop', 'pop stars', 'rock bands', 'K-pop', 'country music', 'movies', 'horror movies', 'NBA', 'NFL', 'soccer', 'MLB', 'Olympics', 'WWE', 'fast food', 'snacks and candy', 'drinks and soda', 'breakfast', 'desserts', 'cooking and kitchen', 'grocery store', 'cars and car brands', 'fashion and clothing brands', 'sneakers', 'makeup and beauty', 'tech and gadgets', 'apps and websites', 'YouTubers and streamers', 'celebrities', 'school life', 'jobs', 'household items', 'holidays', 'Christmas', 'Halloween', 'sports equipment', 'board games and toys', 'animals', 'pets', 'ocean life', 'bugs', 'dinosaurs', 'space', 'weather', 'body and health', 'US states and cities', 'countries', 'landmarks and travel', 'languages', 'history', 'mythology', 'superpowers and fantasy', 'Harry Potter', 'Minecraft', 'Fortnite', 'Roblox', 'emoji', 'slang', 'things that are a color', 'things at a party', 'things in a backpack', 'things at the beach', 'things in a bathroom', 'gym and fitness', 'music instruments', 'dance', 'art', 'books', 'money and shopping'];
 const SPORTS = ['NBA', 'NFL', 'soccer and the Premier League', 'MLB', 'NHL', 'college football', 'March Madness and college basketball', 'tennis', 'golf', 'Formula 1 and NASCAR', 'UFC and boxing', 'WWE', 'Olympics', 'World Cup', 'sports video games like 2K FIFA and Madden', 'sports equipment', 'sports teams and mascots', 'famous athletes', 'sports nicknames and slang', 'skateboarding and extreme sports', 'sneakers and athlete shoes', 'sports moments and records'];
 const SPORT_SET = new Set(SPORTS);
+const SPORTY = /\b(nba|nfl|mlb|nhl|soccer|football|basketball|baseball|hockey|sport|athlete|olympic|team|player|tennis|golf|boxing|ufc|wwe|wrestl|f1|nascar)/i;
 THEMES.push(...SPORTS.filter((t) => !THEMES.includes(t)));
 const GEN_SYS = `You write questions for a party game. Each question is "Name a ___" (or "Name something ___") that anyone aged 13-30 could answer, with MANY valid answers. Players score more for rarer valid answers.
 For each question give the answers split into exactly 6 tiers by how many players would say them: tier 1 the 3-6 most obvious answers, tier 2 next 5-8, tier 3 next 6-10, tier 4 next 8-12, tier 5 next 8-15 rare-but-recognisable answers, tier 6 deep cuts (8-20). Only real, verifiable answers. 45+ answers per question. Short answers (1-4 words), no commas inside an answer; give alternate spellings or nicknames with "|" (e.g. "lebron james|lebron").
@@ -319,11 +320,27 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  if (url.pathname === '/api/fresh' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 2_000_000) req.destroy(); });
+    req.on('end', () => {
+      let d;
+      try { d = JSON.parse(body || '{}'); } catch { return send(res, 400, { error: 'bad json' }); }
+      const n = Math.max(1, Math.min(20, Number(d.n) || 7));
+      const skip = new Set([...(Array.isArray(d.skip) ? d.skip : []), ...(Array.isArray(d.seen) ? d.seen : [])].slice(0, 60000).map(String));
+      const sportOnly = d.theme === 'sports';
+      const pool = aiq.filter((q) => !skip.has(q.id) && !skip.has(q.prompt.toLowerCase()) && (q.score == null || q.score >= 7) && (!sportOnly || q.sport || SPORTY.test(q.prompt)));
+      const pick = [];
+      while (pick.length < n && pool.length) pick.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+      send(res, 200, { total: aiq.length, unseen: pool.length + pick.length, questions: pick.map(({ id, category, prompt, spec }) => ({ id, category, prompt, spec })) });
+    });
+    return;
+  }
   if (url.pathname === '/api/fresh' && req.method === 'GET') {
     const n = Math.max(1, Math.min(20, Number(url.searchParams.get('n')) || 7));
     const skip = new Set(String(url.searchParams.get('skip') || '').split(',').slice(0, 2000));
     const sportOnly = url.searchParams.get('theme') === 'sports';
-    const pool = aiq.filter((q) => !skip.has(q.id) && (q.score == null || q.score >= 7) && (!sportOnly || q.sport || /\b(nba|nfl|mlb|nhl|soccer|football|basketball|baseball|hockey|sport|athlete|olympic|team|player|tennis|golf|boxing|ufc|wwe|wrestl|f1|nascar)/i.test(q.prompt)));
+    const pool = aiq.filter((q) => !skip.has(q.id) && (q.score == null || q.score >= 7) && (!sportOnly || q.sport || SPORTY.test(q.prompt)));
     const pick = [];
     while (pick.length < n && pool.length) pick.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
     return send(res, 200, { total: aiq.length, sports: aiq.filter((q) => q.sport).length, questions: pick.map(({ id, category, prompt, spec }) => ({ id, category, prompt, spec })) });

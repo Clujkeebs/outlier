@@ -48,8 +48,10 @@ export async function fetchFresh(save, n = 3, theme = '') {
   const base = serverUrl();
   if (!base) return [];
   try {
-    const skip = (save.aiSeen || []).slice(-1500).join(',');
-    const res = await fetch(`${base}/api/fresh?n=${n}${theme ? '&theme=' + theme : ''}&skip=${encodeURIComponent(skip)}`, { signal: AbortSignal.timeout(2500) });
+    const res = await fetch(`${base}/api/fresh`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(3000),
+      body: JSON.stringify({ n, theme, skip: (save.aiSeen || []).slice(-20000), seen: (save.seenQ || []).slice(-20000) }),
+    });
     return res.ok ? (await res.json()).questions || [] : [];
   } catch { return []; }
 }

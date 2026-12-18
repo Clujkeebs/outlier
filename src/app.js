@@ -7,7 +7,7 @@ import {
   TIERS, MISS, ROUNDS, ROUND_SECONDS, UNIQUE_BONUS, COMBO_FROM, PROMPTS, matchAnswer, scoreRounds, tierOf, shareText,
   encodeChallenge, decodeChallenge, rareExamples, parseEntry, setWordCheck, localDate, dayNumber, dailySeed, speedBonus, normalize,
 } from './game.js';
-import { pickPrompts, countAllPrompts } from './prompts.js';
+import { pickPrompts, countAllPrompts, letterVariants } from './prompts.js';
 import { dictionary } from './words.js';
 import { load, save as persist } from './store.js';
 import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, currentStreak, rankFor, MAX_LEVEL } from './unlocks.js';
@@ -49,18 +49,47 @@ function freshSeed(kind = 'cats', count = ROUNDS) {
   }
   return best;
 }
-// Swap a few rounds for brand-new AI-made questions (never repeats: the server skips what you've seen).
-async function mixFresh(prompts, n = 3, theme = '') {
-  const fresh = [];
+// ---------------------------------------------------------------- never the same question twice
+// Every question you've ever been asked is remembered (S.seenQ). Games are built only from
+// questions you haven't had: fresh AI-made ones first, then unseen built-in ones.
+let LETTER_POOL = null;
+const letterPool = () => (LETTER_POOL ||= PROMPTS.flatMap(letterVariants));
+const shuffled = (a) => a.map((x) => [Math.random(), x]).sort((p, q) => p[0] - q[0]).map((x) => x[1]);
+function markQ(prompts) {
+  const set = new Set(S.seenQ || []);
+  for (const p of prompts) if (p) set.add(p.prompt.toLowerCase());
+  S.seenQ = [...set].slice(-50000);
+}
+async function freshPrompts(n, theme = '') {
+  const out = [];
+  if (n <= 0) return out;
   for (const q of await fetchFresh(S, n, theme)) {
-    try { const p = parseEntry([q.category, q.prompt, q.spec], `ai:${q.id}`); p.id = `ai:${q.id}`; p.base = null; p.fresh = q.id; fresh.push(p); } catch {}
+    try { const p = parseEntry([q.category, q.prompt, q.spec], `ai:${q.id}`); p.id = `ai:${q.id}`; p.base = null; p.fresh = q.id; out.push(p); } catch {}
   }
-  if (!fresh.length) return prompts;
-  const out = [...prompts];
-  const slots = [1, 3, 5, 6, 2].slice(0, fresh.length);
-  fresh.forEach((p, k) => { out[slots[k]] = p; });
-  S.aiSeen = [...(S.aiSeen || []), ...fresh.map((p) => p.fresh)].slice(-3000);
   return out;
+}
+async function pickUnseen(n = ROUNDS, { filter = () => true, theme = '', ai = 3 } = {}) {
+  const seen = new Set(S.seenQ || []);
+  const fresh = (p) => filter(p) && !seen.has(p.prompt.toLowerCase());
+  const cats = shuffled(PROMPTS.filter(fresh));
+  const letters = shuffled(letterPool().filter(fresh));
+  const wantAI = Math.min(n, Math.max(ai, n - cats.length - letters.length));
+  const out = (await freshPrompts(wantAI + 2, theme)).filter(fresh).slice(0, wantAI);
+  S.aiSeen = [...(S.aiSeen || []), ...out.map((p) => p.fresh)].slice(-20000);
+  const bases = new Set();
+  while (out.length < n && (cats.length || letters.length)) {
+    const from = (Math.random() < 0.2 && letters.length) || !cats.length ? letters : cats;
+    const p = from.shift();
+    if (bases.has(p.base)) continue;
+    bases.add(p.base); out.push(p);
+  }
+  // everything has been played: fall back to the questions you saw longest ago
+  if (out.length < n) {
+    const old = (S.seenQ || []).slice(0, 4000);
+    for (const q of old) { if (out.length >= n) break; const p = PROMPTS.find((x) => x.prompt.toLowerCase() === q && filter(x)); if (p && !out.includes(p)) out.push(p); }
+    S.seenQ = (S.seenQ || []).filter((q) => !out.some((p) => p.prompt.toLowerCase() === q));
+  }
+  return shuffled(out);
 }
 function markSeen(prompts) {
   const keep = Math.max(20, Math.floor(PROMPTS.length * 0.7));
@@ -253,6 +282,7 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
   const tiers = []; const answers = []; const times = []; const fresh = [];
   let score = 0;
   let wildUsed = false;
+  markQ(prompts); saveNow();
   const learnedTiers = await fetchRarity(prompts.map((p) => p.prompt));
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
@@ -521,7 +551,7 @@ async function daily() {
 async function unlimited(seedIn = null, challenge = null) {
   const seed = seedIn ?? freshSeed();
   const label = challenge ? `vs ${challenge.name}` : 'Unlimited';
-  const run = await playRounds({ label, prompts: challenge ? pickPrompts(seed) : await mixFresh(pickPrompts(seed)), powerups: !challenge });
+  const run = await playRounds({ label, prompts: challenge ? pickPrompts(seed) : await pickUnseen(), powerups: !challenge });
   if (!run) return;
   let extraLines = [];
   let won = false;
@@ -537,10 +567,7 @@ async function unlimited(seedIn = null, challenge = null) {
 // ---------------------------------------------------------------- sports
 // Sports only: hand-written sports questions plus fresh AI-made ones (NBA, NFL, soccer, F1, UFC...).
 async function sportsMode() {
-  const recent = new Set(S.recent || []);
-  const pool = PROMPTS.filter((p) => p.category === 'sports');
-  const shuffled = pool.map((p) => [Math.random() + (recent.has(p.base) ? 1 : 0), p]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
-  const prompts = await mixFresh(shuffled.slice(0, ROUNDS), 4, 'sports');
+  const prompts = await pickUnseen(ROUNDS, { filter: (p) => p.category === 'sports' || !!p.fresh, theme: 'sports', ai: 4 });
   const run = await playRounds({ label: '🏆 Sports', prompts, powerups: true });
   if (!run) return;
   await results({ label: 'Sports', run, mode: 'sports', seed: null });
@@ -550,9 +577,8 @@ async function sportsMode() {
 // One category, 45 seconds, name as many as you can. Every answer scores its rarity.
 const RAPID_SECONDS = 45;
 async function rapidFire() {
-  const seed = freshSeed('cats', 1);
-  const prompt = pickPrompts(seed, 1, 'cats')[0];
-  markSeen([prompt]);
+  const prompt = (await pickUnseen(1, { ai: 0, filter: (p) => !p.id.startsWith('l:') }))[0];
+  markSeen([prompt]); markQ([prompt]);
   const got = []; // { display, tier }
   const have = new Set();
   let score = 0;
@@ -629,8 +655,8 @@ async function survival() {
   const used = new Set();
   for (;;) {
     let prompt;
-    for (let k = 0; k < 20; k++) { prompt = pickPrompts(crypto.randomInt(2 ** 31), 1, round >= 8 ? 'letters' : 'cats')[0]; if (!used.has(prompt.base)) break; }
-    used.add(prompt.base);
+    prompt = (await pickUnseen(1, { ai: round % 3 === 2 && round < 8 ? 1 : 0, filter: (p) => !used.has(p.prompt) && (round >= 8 ? p.id.startsWith('l:') : !p.id.startsWith('l:')) }))[0];
+    used.add(prompt.prompt); markQ([prompt]);
     const seconds = Math.max(8, 25 - round);
     const res = await ui.timedInput({
       deadline: Date.now() + seconds * 1000,
@@ -897,8 +923,8 @@ async function party() {
     if (!names.some((x) => x.toLowerCase() === n.toLowerCase())) names.push(n);
     if (names.length >= 8) break;
   }
-  const prompts = await mixFresh(pickPrompts(freshSeed()));
-  markSeen(prompts);
+  const prompts = await pickUnseen();
+  markSeen(prompts); markQ(prompts);
   const players = names.map((name) => ({ name, tiers: [], answers: [], times: [], points: [], score: 0 }));
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
@@ -1280,3 +1306,4 @@ function printHelp() {
   save file: ~/.outlier/save.json (set OUTLIER_HOME to move it)
 `);
 }
+export { pickUnseen as _pickUnseen, markQ as _markQ };
