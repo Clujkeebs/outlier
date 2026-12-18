@@ -30,11 +30,15 @@ Wrong answers cost nothing, so keep guessing until the clock runs out. Land The 
 macOS / Linux:
 ```sh
 curl -fsSL outlier-world-production.up.railway.app/install | sh
+# no curl? use wget:
+wget -qO- outlier-world-production.up.railway.app/install | sh
 ```
 
 Windows (PowerShell):
 ```powershell
 irm outlier-world-production.up.railway.app/win | iex
+# from Command Prompt instead of PowerShell:
+powershell -c "irm outlier-world-production.up.railway.app/win | iex"
 ```
 
 Then type `outlier`. If Node 18+ is missing, the installer puts a private copy in `~/.outlier/node`; nothing else on your system changes.

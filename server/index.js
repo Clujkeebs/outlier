@@ -64,18 +64,35 @@ const GROQ = process.env.GROQ_API_KEY;
 const RPM = { 'openai/gpt-oss-120b': 10, 'openai/gpt-oss-20b': 30, 'qwen/qwen3.8-27b': 30 };
 const calls = new Map();
 let cooldownUntil = 0;
+// Free tier also caps requests per DAY (100 per model). Background work gets at most 20 a day
+// per model; the rest is kept for players' answer checks.
+const RPD = Number(process.env.GROQ_RPD) || 100;
+const BG_RPD = Number(process.env.GROQ_BG_RPD) || 20;
+const dayCalls = new Map(); // model -> [{t, bg}]
+const blockedUntil = new Map(); // model -> time a 429 says to wait until
 function budget(model, background) {
   const now = Date.now();
+  if ((blockedUntil.get(model) || 0) > now) return false;
   const list = (calls.get(model) || []).filter((t) => now - t < 60000);
   calls.set(model, list);
+  const day = (dayCalls.get(model) || []).filter((c) => now - c.t < 86400000);
+  dayCalls.set(model, day);
   if (background && now < cooldownUntil) return false;
   const cap = RPM[model] || 10;
   if (list.length >= (background ? Math.floor(cap / 2) : cap)) return false;
-  list.push(now);
+  if (day.length >= RPD - 2) return false;
+  if (background && day.filter((c) => c.bg).length >= BG_RPD) return false;
+  list.push(now); day.push({ t: now, bg: background });
   return true;
+}
+function note429(model, text) {
+  const m = /try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)?s?/.exec(text || '');
+  const ms = m ? ((+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0)) * 1000 : 60000;
+  blockedUntil.set(model, Date.now() + Math.max(ms, 30000));
 }
 function hit429(background) { if (!background) cooldownUntil = Date.now() + 60000; }
 const MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+// models are tried in order; one out of quota is skipped instantly
 const JUDGE_FILE = path.join(DATA_DIR, 'judge.json');
 let verdicts = {};
 try { verdicts = JSON.parse(fs.readFileSync(JUDGE_FILE, 'utf8')); } catch {}
@@ -108,7 +125,7 @@ async function askModel(model, user, sys = JUDGE_SYS) {
     headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] }),
   });
-  if (!r.ok) { if (r.status === 429) hit429(false); throw new Error(`model ${r.status}`); }
+  if (!r.ok) { const t = await r.text(); if (r.status === 429) { hit429(false); note429(model, t); } throw new Error(`model ${r.status}`); }
   const j = await r.json();
   return JSON.parse(j.choices[0].message.content);
 }
@@ -194,7 +211,7 @@ async function gate(prompts) {
         headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model, temperature: 0, max_tokens: 1500, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GATE_SYS }, { role: 'user', content: prompts.map((p, i) => `${i + 1}. ${p}`).join('\n') }] }),
       });
-      if (!r.ok) continue;
+      if (!r.ok) { if (r.status === 429) note429(model, await r.text()); continue; }
       const sc = JSON.parse((await r.json()).choices[0].message.content).scores;
       if (Array.isArray(sc) && sc.length === prompts.length) return sc.map(Number);
     } catch {}
@@ -212,7 +229,7 @@ async function sweep() {
   aiq = aiq.filter((q) => q.score == null || q.score >= 7);
   if (aiq.length !== before || todo.length) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
 }
-if (GROQ && !process.env.NO_FACTORY) setInterval(sweep, 15000).unref();
+if (GROQ && !process.env.NO_FACTORY) setInterval(sweep, 120000).unref();
 
 let genTurn = 0;
 async function generateBatch() {
@@ -223,7 +240,7 @@ async function generateBatch() {
   const avoid = aiq.filter((q) => q.theme === theme).map((q) => q.prompt).slice(-40);
   const user = `Theme: ${theme}. Write 4 new questions.${avoid.length ? ' Do not repeat these:\n' + avoid.join('\n') : ''}`;
   genTurn++;
-  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'] : ['openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
+  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'] : ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
     if (!budget(model, true)) continue;
     try {
       const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -231,7 +248,7 @@ async function generateBatch() {
         headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model, temperature: 0.9, max_tokens: 8000, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GEN_SYS }, { role: 'user', content: user }] }),
       });
-      if (!r.ok) { console.log('gen', model, r.status, (await r.text()).slice(0, 160)); continue; }
+      if (!r.ok) { const t = await r.text(); if (r.status === 429) note429(model, t); console.log('gen', model, r.status, t.slice(0, 200)); continue; }
       const out = JSON.parse((await r.json()).choices[0].message.content);
       let added = 0;
       const cands = [];
@@ -258,7 +275,7 @@ async function generateBatch() {
     } catch (e) { console.log('gen error', model, e.message); }
   }
 }
-if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 20000).unref(); }
+if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 300000).unref(); }
 export { generateBatch };
 
 // ---------------------------------------------------------------- real-player rarity
@@ -292,7 +309,11 @@ const server = http.createServer((req, res) => {
   // Short install links: no npm or Node needed, the installer brings its own.
   if (url.pathname === '/install' || url.pathname === '/install.sh') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.sh' }); return res.end(); }
   if (url.pathname === '/win' || url.pathname === '/install.ps1') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1' }); return res.end(); }
-  if (url.pathname === '/' || url.pathname === '/health') return send(res, 200, { ok: true, game: 'outlier' });
+  if (url.pathname === '/' || url.pathname === '/health') {
+    const now = Date.now();
+    const ai = Object.fromEntries(Object.keys(RPM).map((m) => [m, { today: (dayCalls.get(m) || []).filter((c) => now - c.t < 86400000).length, blockedMin: Math.max(0, Math.round(((blockedUntil.get(m) || 0) - now) / 60000)) }]));
+    return send(res, 200, { ok: true, game: 'outlier', questions: aiq.length, judged: Object.keys(verdicts).length, ai });
+  }
   if (limited(ip)) return send(res, 429, { error: 'slow down' });
   const m = url.pathname.match(/^\/api\/daily\/(\d{4}-\d{2}-\d{2})$/);
   if (m && req.method === 'GET') {
