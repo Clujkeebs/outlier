@@ -3,7 +3,7 @@
 // Sends only: your callsign, a random player id, the date, your score, tiers and answers.
 import crypto from 'node:crypto';
 
-export const WORLD_SERVER = null;
+export const WORLD_SERVER = 'https://outlier-world-production.up.railway.app';
 export const serverUrl = () => (process.env.OUTLIER_OFFLINE ? null : process.env.OUTLIER_SERVER || WORLD_SERVER);
 
 function playerId(save) { return (save.playerId ||= crypto.randomBytes(12).toString('hex')); }
@@ -25,6 +25,20 @@ export async function fetchDaily(save, date) {
   if (!base) return null;
   try {
     const res = await fetch(`${base}/api/daily/${date}?id=${playerId(save)}`, { signal: AbortSignal.timeout(3500) });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }
+}
+
+// Ask the server's AI judge about an answer that isn't on the built-in list.
+// Returns { valid, tier, name, why } or null when offline.
+export async function judgeAnswer(prompt, answer) {
+  const base = serverUrl();
+  if (!base) return null;
+  try {
+    const res = await fetch(`${base}/api/judge`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(7000),
+      body: JSON.stringify({ prompt, answer }),
+    });
     return res.ok ? await res.json() : null;
   } catch { return null; }
 }

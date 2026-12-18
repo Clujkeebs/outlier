@@ -54,6 +54,71 @@ function board(day, id) {
   };
 }
 
+// ---------------------------------------------------------------- AI judge
+// Answers missing from the built-in lists get checked here: a Wikipedia search grounds the
+// check (so real but obscure things pass), then a small free model decides fit and rarity.
+// Verdicts are cached forever, so each (question, answer) pair costs one model call total.
+const GROQ = process.env.GROQ_API_KEY;
+const MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+const JUDGE_FILE = path.join(DATA_DIR, 'judge.json');
+let verdicts = {};
+try { verdicts = JSON.parse(fs.readFileSync(JUDGE_FILE, 'utf8')); } catch {}
+let verdictsDirty = false;
+setInterval(() => { if (verdictsDirty) { verdictsDirty = false; try { fs.writeFileSync(JUDGE_FILE, JSON.stringify(verdicts)); } catch {} } }, 5000).unref();
+
+const UA = { 'user-agent': 'OutlierGame/1.0 (https://github.com/Clujkeebs/outlier)' };
+async function wikiContext(q) {
+  try {
+    const u = `https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=3&srprop=snippet&format=json&srsearch=${encodeURIComponent(q)}`;
+    const j = await (await fetch(u, { headers: UA, signal: AbortSignal.timeout(2500) })).json();
+    return (j.query?.search || []).map((h) => `${h.title}: ${h.snippet.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&')}`);
+  } catch { return []; }
+}
+
+const JUDGE_SYS = `You are the generous judge of a party game where players name RARE, NICHE answers to prompts like "Name a famous artist". Obscure-but-real answers are the point and must be accepted.
+verdict "yes": it fits the prompt in everyday speech. Count brands, products, blends, slang, nicknames, and fictional things where people would say them (a portal is a mode of transportation; Spike is a seasoning; Nutella is a pizza topping; rainbow is a color). Misspellings and sound-alikes of a valid answer count ("brake dancing" = breakdancing, "lamb chops" is meat, a cut counts as a type of meat). When in doubt, say yes: wrongly rejecting a real answer is much worse than accepting a stretch. Use the Wikipedia results: if they show a real thing with this name that fits, say yes.
+verdict "maybe": could plausibly be a real niche thing that fits but you can't confirm it.
+verdict "no": ONLY when it clearly does not fit: gibberish, wrong kind of thing ("car" for a fruit), a private person ("my uncle steve"), an insult, or obviously made up.
+rarity, how few players would think of it: 0 everyone says it ... 5 deep cut.
+Reply ONLY with JSON: {"verdict":"yes"|"maybe"|"no","rarity":0-5,"name":"correctly spelled answer","why":"max 6 words"}`;
+
+async function askModel(model, user) {
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal: AbortSignal.timeout(6000),
+    headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: JUDGE_SYS }, { role: 'user', content: user }] }),
+  });
+  if (!r.ok) throw new Error(`model ${r.status}`);
+  const j = await r.json();
+  return JSON.parse(j.choices[0].message.content);
+}
+
+const inflight = new Map();
+async function judge(prompt, answer) {
+  const key = `${prompt.toLowerCase()}|${answer}`;
+  if (verdicts[key]) return { ...verdicts[key], cached: true };
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    if (!GROQ) return null;
+    const topic = prompt.replace(/^name (a|an|the|some)?\s*/i, '').replace(/\b(famous|popular|well[- ]known|type of|kind of)\b/gi, '').trim();
+    const [a, b] = await Promise.all([wikiContext(`${answer} ${topic}`), wikiContext(answer)]);
+    const wiki = [...new Set([...a, ...b])].slice(0, 5);
+    const user = `Prompt: ${prompt}\nAnswer: ${answer}\nWikipedia search results for the answer (may be unrelated):\n${wiki.map((w) => '- ' + w.slice(0, 220)).join('\n') || '- none'}`;
+    for (const model of MODELS) {
+      try {
+        const v = await askModel(model, user);
+        if (!['yes', 'maybe', 'no'].includes(v.verdict)) continue;
+        const out = { valid: v.verdict !== 'no', tier: Math.max(0, Math.min(5, Math.round(Number(v.rarity) || 0))), name: String(v.name || answer).slice(0, 40), why: String(v.why || '').slice(0, 60) };
+        verdicts[key] = out; verdictsDirty = true;
+        return out;
+      } catch {}
+    }
+    return null;
+  })().finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
 const clean = (s, n) => String(s ?? '').toLowerCase().replace(/[^\w '&.-]/g, '').trim().slice(0, n);
 
 function send(res, code, body) {
@@ -70,6 +135,21 @@ const server = http.createServer((req, res) => {
   if (m && req.method === 'GET') {
     if (!isDate(m[1])) return send(res, 400, { error: 'bad date' });
     return send(res, 200, board(load(m[1]), clean(url.searchParams.get('id'), 40)));
+  }
+  if (url.pathname === '/api/judge' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 2000) req.destroy(); });
+    req.on('end', async () => {
+      let d;
+      try { d = JSON.parse(body); } catch { return send(res, 400, { error: 'bad json' }); }
+      const prompt = String(d.prompt ?? '').slice(0, 120).trim();
+      const answer = clean(d.answer, 40);
+      if (!prompt || answer.length < 2) return send(res, 400, { error: 'bad entry' });
+      const v = await judge(prompt, answer);
+      if (!v) return send(res, 503, { error: 'judge unavailable' });
+      send(res, 200, v);
+    });
+    return;
   }
   if (url.pathname === '/api/daily' && req.method === 'POST') {
     let body = '';

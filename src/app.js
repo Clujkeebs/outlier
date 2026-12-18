@@ -14,7 +14,7 @@ import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, curre
 import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
 import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
 import { VERSION, autoUpdate, updateCommand } from './update.js';
-import { serverUrl, submitDaily, fetchDaily } from './world.js';
+import { serverUrl, submitDaily, fetchDaily, judgeAnswer } from './world.js';
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
@@ -226,9 +226,20 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     const res = await ui.timedInput({
       deadline: Date.now() + seconds * 1000,
       render: (state) => roundScreen({ label, prompt, i, total: prompts.length, score, combo, state, seconds, powerups, rule }),
-      validate: (text) => {
+      validate: async (text) => {
         const hit = matchAnswer(prompt, text);
         if (!hit) {
+          // Not on our list: ask the AI judge (Wikipedia-grounded) whether it's a real answer.
+          const clean0 = normalize(text);
+          if (clean0.length >= 2) {
+            const j = await judgeAnswer(prompt.prompt, clean0);
+            if (j && j.valid) {
+              if (rule === 'elite' && j.tier < 3) return { ok: false, msg: `"${j.name}" is ${TIERS[j.tier].name} — too common here, go rarer` };
+              logClaim(prompt, clean0);
+              return { ok: true, tier: j.tier, display: j.name.toLowerCase(), ai: true, why: j.why };
+            }
+            if (j && !j.valid) return { ok: false, msg: `"${text}" doesn't count${j.why ? ' · ' + j.why.toLowerCase() : ''}` };
+          }
           // Wildcard: our lists can't hold every answer. Press enter twice to play an unlisted one.
           const clean = normalize(text);
           if (!wildUsed && rule !== 'elite' && /^[a-z][a-z ]{2,}$/.test(clean)) {
@@ -259,7 +270,7 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     let tier = res.result ? res.result.tier : -1;
     tiers.push(tier);
     answers.push(res.result ? res.result.display : null);
-    const typed = res.result?.wild ? '__wild' : res.result?.corrected ? res.text : null;
+    const typed = res.result?.ai ? '__ai' : res.result?.wild ? '__wild' : res.result?.corrected ? res.text : null;
     times.push(res.result ? res.ms : null);
     const isNew = res.result ? discover(S, prompt, res.result.display) : false;
     fresh.push(isNew);
@@ -313,7 +324,7 @@ function revealLines(prompt, tier, display, pts, isNew, typed = null, footer = '
       ? col(MISS.color, B + 'SCRUBBED' + R) + dim(' · the clock ran out')
       : B + second(display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(B + `+${pts.total}` + R) + (parts.length ? dim('  (') + parts.join(dim(', ')) + dim(')') : '')
         + (isNew ? '  ' + gradient(' NEW! ', PALETTES.rare) + dim(' added to codex') : '')
-        + (typed === '__wild' ? '  ' + col(214, B + 'WILDCARD' + R) + dim(' · sent to your claims list') : typed ? dim(`  · autocorrected from "${cut(typed, 20)}"`) : ''),
+        + (typed === '__ai' ? '  ' + col(51, B + 'VERIFIED' + R) + dim(' · not on our list, checked live') : typed === '__wild' ? '  ' + col(214, B + 'WILDCARD' + R) + dim(' · sent to your claims list') : typed ? dim(`  · autocorrected from "${cut(typed, 20)}"`) : ''),
     nearMiss || (tier === 5 ? gradient('you found an OUTLIER. almost nobody says that.', PALETTES.rare) : dim('rare ones: ') + col(201, ex.join(', '))),
     '',
     dim(footer) + dim('  ·  any key to skip'),
@@ -699,15 +710,27 @@ async function openCrate() {
     paint([...base(), ...frame(['', dim('opening supply crate…'), ...crateFrame(f % 2 ? Math.min(3, f / 4) : -Math.min(3, f / 4))])]);
     await ui.sleep(60 + f * 6);
   }
-  const names = CRATE_ITEMS.map((x) => x);
   const finalLabel = result.item ? result.item.name : result.powerup ? `${POWERUPS[result.powerup].name} ×${result.count}` : `${result.stardust} stardust`;
   const finalColor = result.item ? RARITY[result.item.rarity].color : 220;
-  let delay = 35;
-  for (let n = 0; n < 22; n++) {
-    const it = names[Math.floor(Math.random() * names.length)];
-    paint([...base(), ...frame(['', dim('▼'), ...crateFrame(0, 2), '', '      ' + col(RARITY[it.rarity].color, B + `» ${it.name} «` + R), dim('▲')])]);
-    await ui.sleep(delay);
-    delay *= 1.13;
+  // Reel: a strip of items scrolls past the marker, slows down and stops on what you won.
+  const randomCell = () => { const it = CRATE_ITEMS[Math.floor(Math.random() * CRATE_ITEMS.length)]; return { label: it.name, color: RARITY[it.rarity].color }; };
+  const STOP = 38;
+  const strip = Array.from({ length: STOP + 3 }, randomCell);
+  strip[STOP] = { label: finalLabel, color: finalColor };
+  const CELL = 14;
+  const cellText = (c, mid) => { const t = cut(c.label, CELL - 2); const pad = CELL - 2 - [...t].length; const l = ' '.repeat(Math.floor(pad / 2)); const r = ' '.repeat(pad - l.length); return mid ? `\x1b[48;5;${c.color}m\x1b[38;5;16m${B} ${l}${t}${r} ${R}` : col(c.color, ` ${l}${t}${r} `); };
+  const reel = (pos) => {
+    const i = Math.floor(pos);
+    const cells = [-2, -1, 0, 1, 2].map((d) => cellText(strip[Math.max(0, i + d)], d === 0)).join(dim('│'));
+    const marker = ' '.repeat(CELL * 2 + 2 + Math.floor(CELL / 2)) + accent('▼');
+    return ['', marker, dim('─'.repeat(CELL * 5 + 4)), cells, dim('─'.repeat(CELL * 5 + 4)), marker.replace('▼', '▲')];
+  };
+  const FRAMES = 46;
+  for (let f = 0; f <= FRAMES; f++) {
+    const t = f / FRAMES;
+    const pos = 2 + (STOP - 2) * (1 - Math.pow(1 - t, 3)); // ease out: fast, then a slow crawl
+    paint([...base(), ...frame([gradient('SUPPLY CRATE', PALETTES.gold), ...reel(pos)])]);
+    await ui.sleep(28 + Math.round(170 * t * t));
   }
   const big = result.item && (result.item.rarity === 'epic' || result.item.rarity === 'legendary');
   for (let f = 0; f < (big ? 14 : 6); f++) {
