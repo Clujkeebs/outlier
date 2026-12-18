@@ -1,10 +1,10 @@
 {
   "name": "outlier-game",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "A terminal word game: name the answer nobody else would. Daily, unlimited, party and online modes with unlockables.",
   "type": "module",
   "bin": { "outlier": "bin/outlier.js" },
-  "files": ["bin", "src", "scripts", "install.sh", "install.ps1", "README.md", "LICENSE"],
+  "files": ["bin", "src", "server", "scripts", "install.sh", "install.ps1", "README.md", "LICENSE"],
   "scripts": {
     "start": "node bin/outlier.js",
     "test": "node --test test/*.test.js",

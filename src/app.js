@@ -14,6 +14,7 @@ import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, curre
 import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
 import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
 import { VERSION, autoUpdate, updateCommand } from './update.js';
+import { serverUrl, submitDaily, fetchDaily } from './world.js';
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
@@ -122,32 +123,36 @@ const sceneRows = () => Math.max(10, Math.min(22, ui.rows() - 13));
 async function launch(tier, top, pts = null) {
   const sc = new Scene({ H: sceneRows(), ship: shipOf(), trail: S.equipped.trail });
   const show = (extra = []) => paint([...top, ...frame(sc.render()), ...extra]);
-  if (tier < 0) {
-    sc.smoke = true;
-    for (let f = 0; f < 12; f++) { sc.shake = f % 2 ? 1 : -1; sc.step(); show(); await ui.sleep(60); }
+  ui.animStart(); // any key skips to the end
+  try {
+    if (tier < 0) {
+      sc.smoke = true;
+      for (let f = 0; f < 10; f++) { sc.shake = f % 2 ? 1 : -1; sc.step(); show(); await ui.asleep(50); }
+      sc.shake = 0;
+      sc.highlight = -1;
+      show();
+      return sc;
+    }
+    for (let f = 0; f < 3; f++) { sc.shake = f % 2; sc.emit(); sc.step(); show(); await ui.asleep(45); }
     sc.shake = 0;
-    sc.highlight = -1;
+    const start = sc.groundY();
+    const target = sc.bandRow(tier);
+    const frames = 10 + tier * 2;
+    for (let f = 0; f <= frames; f++) {
+      const p = 1 - Math.pow(1 - f / frames, 3);
+      sc.shipY = start + (target - start) * p;
+      if (f < frames) sc.emit();
+      sc.step();
+      show();
+      await ui.asleep(32);
+    }
+    sc.shipY = target;
+    sc.highlight = tier;
+    if (pts) sc.float(`+${pts}`, tier >= 4 ? [255, 120, 230] : [255, 230, 120]);
+    if (tier >= 4) { sc.burst(tier === 5 ? 60 : 25); if (tier === 5) process.stdout.write('\x07'); }
+    for (let f = 0; f < (tier >= 4 ? 16 : 6); f++) { sc.step(); show(); await ui.asleep(45); }
     return sc;
-  }
-  // ignition
-  for (let f = 0; f < 4; f++) { sc.shake = f % 2; sc.emit(); sc.step(); show(); await ui.sleep(55); }
-  sc.shake = 0;
-  const start = sc.groundY();
-  const target = sc.bandRow(tier);
-  const frames = 12 + tier * 3;
-  for (let f = 0; f <= frames; f++) {
-    const p = 1 - Math.pow(1 - f / frames, 3);
-    sc.shipY = start + (target - start) * p;
-    if (f < frames) sc.emit();
-    sc.step();
-    show();
-    await ui.sleep(40);
-  }
-  sc.highlight = tier;
-  if (pts) sc.float(`+${pts}`, tier >= 4 ? [255, 120, 230] : [255, 230, 120]);
-  if (tier >= 4) { sc.burst(tier === 5 ? 60 : 25); if (tier === 5) process.stdout.write('\x07'); }
-  for (let f = 0; f < (tier >= 4 ? 22 : 10); f++) { sc.step(); show(); await ui.sleep(50); }
-  return sc;
+  } finally { ui.animEnd(); }
 }
 
 // ---------------------------------------------------------------- one round
@@ -262,15 +267,37 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     if (rule === 'noPad' && tier === 0) pts = { ...pts, base: 0, total: pts.total - TIERS[0].points };
     score += pts.total;
     const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
-    const sc = await launch(tier, top, pts.total);
-    paint([...top, ...frame(sc.render()), ...revealLines(prompt, tier, answers[i], pts, isNew, typed)]);
-    await ui.anyKey(10000);
+    await launch(tier, top, pts.total);
+    const last = i === prompts.length - 1;
+    await ui.autoNext((secs) => [...top, ...answerBoard(prompt, tier, answers[i]), ...revealLines(prompt, tier, answers[i], pts, isNew, typed, last ? `results in ${secs}s` : `next question in ${secs}s`)], tier >= 4 ? 5000 : 4000);
     if (rule === 'sudden' && tier < 0) { prompts = prompts.slice(0, i + 1); break; }
   }
   return { tiers, answers, times, fresh, score, prompts };
 }
 
-function revealLines(prompt, tier, display, pts, isNew, typed = null) {
+// The answer board: every tier with a few of its answers, yours highlighted in place.
+function answerBoard(prompt, tier, display) {
+  const w = W();
+  const rows = [];
+  for (let t = TIERS.length - 1; t >= 0; t--) {
+    const list = prompt.tiers[t].filter((a) => a.core !== false);
+    const pick = [];
+    if (t === tier && display) pick.push(display);
+    for (const a of list) { if (pick.length >= 5) break; if (a.display !== display) pick.push(a.display); }
+    const label = t === tier ? `\x1b[48;5;${TIERS[t].color}m\x1b[38;5;16m${B} ${padEnd(TIERS[t].name, 12)} ${R}` : ' ' + col(TIERS[t].color, padEnd(TIERS[t].name, 12)) + ' ';
+    let line = '';
+    for (const name of pick) {
+      const cell = name === display && t === tier ? B + '\x1b[7m' + ` ${name} ` + R : second(name);
+      if (ui.visLen(line + cell) + 20 > w) break;
+      line += (line ? dim(' · ') : '') + cell;
+    }
+    const more = list.length > pick.length ? dim(`  +${list.length - pick.length}`) : '';
+    rows.push(label + dim(padStart(`+${TIERS[t].points}`, 5)) + '  ' + line + more);
+  }
+  return frame(['', gradient('THE BOARD', PALETTES.title) + dim(`  ·  ${prompt.tiers.reduce((n, t) => n + t.length, 0)} answers`), ...rows, '']);
+}
+
+function revealLines(prompt, tier, display, pts, isNew, typed = null, footer = 'press any key') {
   const total = prompt.tiers.reduce((n, t) => n + t.filter((a) => a.core !== false).length, 0);
   const parts = [];
   if (pts.combo) parts.push(gradient(`combo +${pts.combo}`, PALETTES.fire));
@@ -287,9 +314,9 @@ function revealLines(prompt, tier, display, pts, isNew, typed = null) {
       : B + second(display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(B + `+${pts.total}` + R) + (parts.length ? dim('  (') + parts.join(dim(', ')) + dim(')') : '')
         + (isNew ? '  ' + gradient(' NEW! ', PALETTES.rare) + dim(' added to codex') : '')
         + (typed === '__wild' ? '  ' + col(214, B + 'WILDCARD' + R) + dim(' · sent to your claims list') : typed ? dim(`  · autocorrected from "${cut(typed, 20)}"`) : ''),
-    nearMiss || dim(`${total.toLocaleString()} answers on the board · rare ones: `) + col(201, ex.join(', ')),
+    nearMiss || (tier === 5 ? gradient('you found an OUTLIER. almost nobody says that.', PALETTES.rare) : dim('rare ones: ') + col(201, ex.join(', '))),
     '',
-    dim('press any key'),
+    dim(footer) + dim('  ·  any key to skip'),
   ]);
 }
 
@@ -303,6 +330,7 @@ async function animateBar(label, from, to, w, colorStops, extraFn) {
 }
 
 async function results({ label, run, mode, date, seed, extraLines = [], recordOpts = {}, campaignInfo = null }) {
+  const worldP = mode === 'daily' ? submitDaily(S, { date, score: run.score, tiers: run.tiers, answers: run.answers }) : null;
   const prevBest = S.best;
   const lvlBefore = levelFor(S.xp);
   const xpBefore = S.xp;
@@ -344,10 +372,13 @@ async function results({ label, run, mode, date, seed, extraLines = [], recordOp
   await animateBar(accent(`+${rec.xp} XP`) + dim(`  LV ${lvl} ${rank.name}`), fracBefore, fracAfter, 24, PALETTES.title, (barLine) => [...top(run.prompts.length, run.score), '', barLine]);
   const xpLine = accent(`+${rec.xp} XP`) + dim(`  LV ${lvl} `) + col(rank.color, rank.name) + ' ' + gradient(ui.bar(fracAfter, 24, '█', '░'), PALETTES.title)
     + (rec.levelAfter > lvlBefore ? '  ' + gradient(` LEVEL UP! +${rec.levelCrates} crate${rec.levelCrates > 1 ? 's' : ''} `, PALETTES.gold) : '');
+  const world = worldP ? await worldP : null;
+  const worldLines = world ? worldSummary(world, run) : [];
   let copied = '';
   for (;;) {
     paint([
       ...top(run.prompts.length, run.score),
+      ...worldLines,
       ...frame([
         '',
         xpLine,
@@ -367,6 +398,35 @@ async function results({ label, run, mode, date, seed, extraLines = [], recordOp
     if (s === 'c') { copied = copyToClipboard(share + (code ? `\nbeat me: outlier challenge ${code}` : '')) ? 'copied!' : 'no clipboard tool found'; continue; }
     if (k.name === 'return' || k.name === 'escape' || s === 'q' || s === ' ') return;
   }
+}
+
+// ---------------------------------------------------------------- world
+function worldSummary(w, run) {
+  const pct = (q, k) => (q.minePct == null ? dim('—') : q.minePct <= 5 ? col(201, B + `${q.minePct}%` + R) : q.minePct <= 20 ? col(208, `${q.minePct}%`) : dim(`${q.minePct}%`));
+  return frame([
+    '',
+    gradient('🌍 WORLD', PALETTES.title) + dim('  ·  ') + B + `#${w.rank}` + R + dim(` of ${w.players} pilots today`) + (w.rank === 1 ? '  ' + gradient(' TOP OF THE WORLD ', PALETTES.gold) : ''),
+    dim('players who said your answer: ') + w.questions.map((q, k) => pct(q, k)).join(dim(' · ')),
+  ]);
+}
+
+async function worldBoard() {
+  const d = today();
+  paint([...header(), ...frame([dim('loading today\'s world board…')])]);
+  const w = await fetchDaily(S, d);
+  if (!w) return message('Could not reach the world server.', 'check your internet and try again');
+  const prompts = pickPrompts(dailySeed(d));
+  const played = !!S.daily[d];
+  paint([...header(), ...frame([
+    gradient(`WORLD · DAILY #${dayNumber(d)}`, PALETTES.title) + dim(`  ·  ${w.players} pilots`) + (w.rank ? dim('  ·  you are ') + B + `#${w.rank}` + R : ''),
+    '',
+    ...w.top.map((p, k) => (p.me ? B + accent(padEnd(`${k + 1}. ${p.name}`, 20)) + R : padEnd(`${k + 1}. ${p.name}`, 20)) + padStart(accent(String(p.score)), 6) + '  ' + p.tiers.map((t) => col(tierOf(t).color, '█')).join('')),
+    '',
+    ...(played ? [dim('most said today:'), ...w.questions.map((q, k) => dim(`${k + 1} `) + padEnd(second(cut(prompts[k].prompt, 34)), 36) + q.top.slice(0, 3).map((a) => `${a.answer} ${dim(a.pct + '%')}`).join(dim(' · ')))] : [dim('play today\'s daily to see what everyone said')]),
+    '',
+    dim('press any key'),
+  ])]);
+  await ui.nextKey();
 }
 
 // ---------------------------------------------------------------- modes
@@ -514,13 +574,12 @@ async function survival() {
     if (res.result) discover(S, prompt, res.result.display);
     if (tier < 0) lives -= 1;
     const top = frame(['', gradient('SURVIVAL', PALETTES.fire) + dim(`  ·  round ${round + 1}  ·  `) + col(196, '♥'.repeat(Math.max(0, lives))) + dim('♡'.repeat(3 - Math.max(0, lives))), dim(cut(prompt.prompt, W())), '']);
-    const sc = await launch(tier, top, tier < 0 ? null : pts);
-    paint([...top, ...frame(sc.render()), ...frame([
+    await launch(tier, top, tier < 0 ? null : pts);
+    await ui.autoNext((secs) => [...top, ...answerBoard(prompt, tier, res.result?.display), ...frame([
       tier < 0 ? col(196, B + 'SCRUBBED · -1 life' + R) : B + second(res.result.display.toUpperCase()) + R + dim('  →  ') + tierTag(tier) + '  ' + accent(`+${pts}`) + dim(round ? `  (survival +${round * 2})` : ''),
       dim(`next clock: ${Math.max(8, 25 - round - 1)}s`) + (round + 1 === 8 ? col(214, '  · letters unlocked: it gets harder') : ''),
-      dim('press any key'),
-    ])]);
-    await ui.anyKey(6000);
+      dim(lives <= 0 ? `game over in ${secs}s` : `next in ${secs}s · any key to skip`),
+    ])], 3500);
     round += 1;
     if (lives <= 0) break;
   }
@@ -1075,7 +1134,7 @@ export async function main(argv) {
   ui.clear();
   await ensureName(nameArg);
 
-  const direct = { rapid: rapidFire, survival, wordlab: wordLab, daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
+  const direct = { world: worldBoard, rapid: rapidFire, survival, wordlab: wordLab, daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
   if (direct[cmd]) await direct[cmd]();
 
   let start = 0;
@@ -1085,6 +1144,7 @@ export async function main(argv) {
     const q = todaysQuests(S, d);
     const items = [
       { label: 'Daily Launch', hint: dailyDone ? `#${dayNumber(d)} · ${dailyDone.score} pts · done` : `#${dayNumber(d)} · same prompts for everyone · +25 ✦`, value: daily },
+      ...(serverUrl() ? [{ label: 'World board', hint: 'today\'s leaderboard and what everyone said', value: worldBoard }] : []),
       { label: 'Campaign', hint: `★ ${totalStars(S)}/${TOTAL_MISSIONS * 3} · ${TOTAL_MISSIONS} missions, 6 sectors`, value: campaign },
       { label: 'Unlimited', hint: 'endless launches · power-ups on', value: () => unlimited() },
       { label: 'Rapid Fire', hint: `45s, one category, name everything · best ${S.rapidBest || 0}`, value: rapidFire },

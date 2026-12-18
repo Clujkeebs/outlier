@@ -50,7 +50,7 @@ export async function installLatest({ timeoutMs = 60000 } = {}) {
     const t = spawnSync('tar', ['-xzf', tgz, '-C', out, '--strip-components=1'], { stdio: 'ignore' });
     if (t.status !== 0) return { ok: false, msg: 'could not unpack the download (is tar installed?)' };
     const pkg = JSON.parse(fs.readFileSync(path.join(out, 'package.json'), 'utf8'));
-    for (const item of ['src', 'bin', 'scripts', 'package.json', 'README.md', 'LICENSE', 'install.sh', 'install.ps1']) {
+    for (const item of ['src', 'bin', 'server', 'scripts', 'package.json', 'README.md', 'LICENSE', 'install.sh', 'install.ps1']) {
       const from = path.join(out, item);
       if (!fs.existsSync(from)) continue;
       const to = path.join(ROOT, item);

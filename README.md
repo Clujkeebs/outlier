@@ -64,6 +64,10 @@ Already have Node? `npx github:Clujkeebs/outlier` plays instantly, or `npm insta
   For play over the internet, expose the host's port (default 7777) with [Tailscale](https://tailscale.com), `ngrok tcp 7777`, or a router port-forward. `outlier serve [port]` runs a room server that resets after each game.
 - **Challenge codes**: every Unlimited result prints a code. A friend runs `outlier challenge OUT-…` to play your exact questions and beat your score.
 
+## World board
+
+When a world server is set, your Daily Launch result joins a shared leaderboard and the results show what share of real players gave each of your answers. Only your callsign, a random player id, your score and your answers are sent. Play offline with `OUTLIER_OFFLINE=1`. Run your own server with `node server/index.js` (needs `PORT`, optional `DATA_DIR`) and point the game at it with `OUTLIER_SERVER=https://your-host`.
+
 ## Answers
 
 - **Autocorrect**: typos, swapped letters, sound-alike spellings (brocolli, pinapple, watermellon), missing spaces and plurals are all fixed, and the reveal says what it corrected. A correctly spelled real word is never turned into a different answer.

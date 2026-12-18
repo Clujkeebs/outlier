@@ -95,6 +95,25 @@ export function bar(frac, w, on = '█', off = '░') {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Skippable animations: while one runs, any key fast-forwards it.
+let skipping = false;
+export function animStart() { skipping = false; handler = (s, k) => { if (k?.name !== '__resize') skipping = true; }; }
+export function animEnd() { handler = null; const was = skipping; skipping = false; return was; }
+export const asleep = (ms) => (skipping ? Promise.resolve() : sleep(ms));
+
+// Shows render(secondsLeft) and moves on after ms, or at once on any key.
+export function autoNext(render, ms) {
+  return new Promise((resolve) => {
+    const end = Date.now() + ms;
+    const draw = () => paint(render(Math.max(0, Math.ceil((end - Date.now()) / 1000))));
+    const tick = setInterval(() => { if (Date.now() >= end) done({}); else draw(); }, 250);
+    const done = (r) => { clearInterval(tick); if (handler === mine) handler = null; resolve(r); };
+    const mine = (s, k) => { if (k?.name === '__resize') return draw(); done({ s, k }); };
+    handler = mine;
+    draw();
+  });
+}
+
 // --- keys ------------------------------------------------------------------
 let handler = null;
 let started = false;
