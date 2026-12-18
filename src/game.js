@@ -98,7 +98,7 @@ export function soundKey(s) {
     .replace(/(.)\1+/g, '$1')
     .replace(/(?!^)[aeiou]/g, '');
 }
-const typoBudget = (len) => (len <= 3 ? 0 : len <= 5 ? 1 : len <= 9 ? 2 : 3);
+const typoBudget = (len) => (len <= 3 ? 0 : len <= 5 ? 1 : len <= 8 ? 2 : len <= 12 ? 3 : 4);
 
 function soundIndexFor(prompt) {
   if (prompt.soundIndex) return prompt.soundIndex;
@@ -119,15 +119,55 @@ let isRealWord = () => false;
 export function setWordCheck(fn) { isRealWord = fn; }
 
 // Returns { tier, display, corrected? } or null when the answer is not on the board.
+// Tries the answer as typed, then forgiving variants: filler words dropped, the prompt's own
+// words dropped ("peanut butter cookie" for a cookie prompt), then any answer named inside it
+// ("lamb chops" -> lamb), then per-word spelling fixes ("brake dancing" -> breakdancing).
+const FILLER = new Set(['a', 'an', 'the', 'some', 'my', 'of', 'type', 'kind']);
 export function matchAnswer(prompt, input) {
   const n = normalize(input);
+  if (!n) return null;
+  const first = matchCore(prompt, n);
+  if (first || prompt.exact) return first;
+  const promptWords = new Set(normalize(prompt.prompt || '').split(' ').flatMap((w) => [w, singular(w)]));
+  const words = n.split(' ');
+  const variants = [
+    words.filter((w) => !FILLER.has(w)).join(' '),
+    words.filter((w) => !FILLER.has(w) && !promptWords.has(w) && !promptWords.has(singular(w))).join(' '),
+  ];
+  for (const v of variants) if (v && v !== n) { const h = matchCore(prompt, v); if (h) return { ...h, corrected: true }; }
+  if (words.length > 1) {
+    // an answer named inside the input, longest first
+    const index = indexFor(prompt);
+    for (let len = words.length - 1; len >= 1; len--) {
+      for (let i = 0; i + len <= words.length; i++) {
+        const sub = words.slice(i, i + len).join(' ');
+        if (sub.replace(/ /g, '').length < 4 || FILLER.has(sub)) continue;
+        const h = index.get(sub) || index.get(singular(sub));
+        if (h) return { ...h, corrected: true };
+      }
+    }
+    // fix each word on its own, then retry ("brake dancing" -> "break dancing" -> breakdancing)
+    const vocab = new Set();
+    for (const key of index.keys()) for (const w of key.split(' ')) if (w.length >= 3) vocab.add(w);
+    const fixed = words.map((w) => {
+      if (vocab.has(w) || w.length < 4) return w;
+      let best = w; let bd = typoBudget(w.length) + 1;
+      for (const v of vocab) { if (Math.abs(v.length - w.length) > 2) continue; const d = levenshtein(w, v); if (d < bd || (d === bd && v[0] === w[0] && best[0] !== w[0])) { bd = d; best = v; } }
+      return bd <= Math.max(1, typoBudget(w.length)) ? best : w;
+    }).join(' ');
+    if (fixed !== n) { const h = matchCore(prompt, fixed, true); if (h) return { ...h, corrected: true }; }
+  }
+  return null;
+}
+
+function matchCore(prompt, n, skipRealWord = false) {
   if (!n) return null;
   const index = indexFor(prompt);
   const squashed = n.replace(/ /g, '');
   const direct = index.get(n) || index.get(squashed) || (prompt.exact ? null : index.get(singular(n)));
   if (direct) return direct;
   if (prompt.exact || squashed.length < 4) return null;
-  const realWord = !n.includes(' ') && isRealWord(n) && isRealWord(singular(n));
+  const realWord = !skipRealWord && !n.includes(' ') && isRealWord(n) && isRealWord(singular(n));
   // 1. spacing ("ice cream" vs "icecream")
   for (const [key, hit] of index) if (key.replace(/ /g, '') === squashed) return { ...hit, corrected: true };
   // 2. closest spelling within a budget that grows with word length; ties go to the same first letter

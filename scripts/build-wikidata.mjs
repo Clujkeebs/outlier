@@ -89,7 +89,7 @@ const ACTOR_OCC = 'wd:Q33999 wd:Q10800557 wd:Q10798782 wd:Q2405480 wd:Q2259451';
 const MUSICIAN_OCC = 'wd:Q177220 wd:Q2252262 wd:Q639669 wd:Q488205 wd:Q36834 wd:Q753110 wd:Q855091 wd:Q386854';
 const BAND = 'wd:Q215380 wd:Q5741069 wd:Q216337 wd:Q2088357 wd:Q9212979 wd:Q641066 wd:Q56816954 wd:Q281643';
 const CAR = 'wd:Q3231690 wd:Q1420 wd:Q17005461 wd:Q59773381';
-const isType = (v, types) => `?${v} wdt:P31 ?${v}type . VALUES ?${v}type { ${types} }`;
+const isType = (v, types) => `?${v} wdt:P31 ?${v}type . VALUES ?${v}type { ${types} }${types === FILM ? ` FILTER NOT EXISTS { ?${v} wdt:P31 wd:Q93204 }` : ''}`;
 const enLabel = (v, out) => `?${v} rdfs:label ?${out} . FILTER(LANG(?${out}) = "en")`;
 const year = (v) => `OPTIONAL { ?${v} wdt:P577 ?${v}date . }`;
 
@@ -186,12 +186,12 @@ const FAMILIES = [
   {
     key: 'artist-songs', category: 'music', prompt: (s) => `Name a song by ${s}`,
     subjects: () => `SELECT ?s ?sl ?label WHERE { ?x wdt:P175 ?s . ${isType('x', SONG)} ?s wikibase:sitelinks ?sl . FILTER(?sl >= 20) ${enLabel('s', 'label')} } GROUP BY ?s ?sl ?label HAVING(COUNT(?x) >= 8)`,
-    edge: `?a wdt:P175 ?s . ${isType('a', SONG)}`, minA: 2, famous: 15,
+    edge: `?a wdt:P175 ?s . ${isType('a', SONG)}`, minA: 2, famous: 15, release: true,
   },
   {
     key: 'artist-albums', category: 'music', prompt: (s) => `Name an album by ${s}`,
     subjects: () => `SELECT ?s ?sl ?label WHERE { ?x wdt:P175 ?s . ${isType('x', ALBUM)} ?s wikibase:sitelinks ?sl . FILTER(?sl >= 25) ${enLabel('s', 'label')} } GROUP BY ?s ?sl ?label HAVING(COUNT(?x) >= 8)`,
-    edge: `?a wdt:P175 ?s . ${isType('a', ALBUM)}`, minA: 2, famous: 12,
+    edge: `?a wdt:P175 ?s . ${isType('a', ALBUM)}`, minA: 2, famous: 12, release: true,
   },
   {
     key: 'band-members', category: 'music', prompt: (s) => `Name a member of ${s}`, human: true,
@@ -289,8 +289,8 @@ const FAMILIES = [
 // Year/decade families: no subject entity, the subject is a number.
 const YEAR_FAMILIES = [
   { key: 'year-films', category: 'movies', prompt: (y) => `Name a movie released in ${y}`, from: 1930, to: 2025, types: FILM, prop: 'P577', minA: 25, famous: 60 },
-  { key: 'year-songs', category: 'music', prompt: (y) => `Name a song released in ${y}`, from: 1955, to: 2025, types: SONG, prop: 'P577', minA: 10, famous: 30 },
-  { key: 'year-albums', category: 'music', prompt: (y) => `Name an album released in ${y}`, from: 1960, to: 2025, types: ALBUM, prop: 'P577', minA: 15, famous: 35 },
+  { key: 'year-songs', category: 'music', prompt: (y) => `Name a song released in ${y}`, from: 1955, to: 2025, types: SONG, prop: 'P577', minA: 10, famous: 30, release: true },
+  { key: 'year-albums', category: 'music', prompt: (y) => `Name an album released in ${y}`, from: 1960, to: 2025, types: ALBUM, prop: 'P577', minA: 15, famous: 35, release: true },
   { key: 'year-games', category: 'games', prompt: (y) => `Name a video game released in ${y}`, from: 1980, to: 2025, types: GAME, prop: 'P577', minA: 15, famous: 35 },
   { key: 'year-tv', category: 'tv', prompt: (y) => `Name a TV show that premiered in ${y}`, from: 1950, to: 2025, types: TV, prop: 'P580', minA: 15, famous: 35 },
   { key: 'year-people', category: 'people', prompt: (y) => `Name a famous person born in ${y}`, from: 1900, to: 2005, types: 'wd:Q5', prop: 'P569', minA: 70, famous: 120, human: true },
@@ -304,6 +304,8 @@ const DECADE_FAMILIES = OCCUPATIONS.slice(0, 26).map(([key, noun, occ, floor]) =
 
 const FAMOUS_NEEDED = 3;
 const BAD_LABEL = /^(Q\d+|L\d+|P\d+)$|^\d+$|\b(list of|discography|filmography|season \d)\b/i;
+// Compilations, remixes and reissues are not what anyone means by "an album by".
+const BAD_RELEASE = /\b(remix(es)?|greatest hits|best of|the collection|collection|anthology|vol\.|volume \d|live (at|in|from)|edition|demos?|b-sides|essential|deluxe|hits|unplugged|box set|instrumentals?|karaoke|acoustic|mix\b|edit\b)/i;
 function cleanLabel(s) { return s.replace(/\s+/g, ' ').trim(); }
 function goodLabel(s) { return s && s.length <= 60 && !BAD_LABEL.test(s) && normalize(s).length >= 1 && /[A-Za-z0-9]/.test(s); }
 
@@ -357,7 +359,7 @@ async function runFamily(fam) {
     }
     for (const r of rows) {
       const s = qid(r.s); const a = qid(r.a); const label = cleanLabel(r.al);
-      if (s === a || !goodLabel(label)) continue;
+      if (s === a || !goodLabel(label) || (fam.release && BAD_RELEASE.test(label))) continue;
       if (!edges.has(s)) edges.set(s, new Map());
       edges.get(s).set(a, { id: a, label, sl: +r.asl });
     }
@@ -390,7 +392,7 @@ async function runYearFamily(fam) {
     let rows;
     try { rows = await sparql(q); } catch (e) { console.warn(`  skip ${fam.key} ${y}: ${e.message.slice(0, 80)}`); return; }
     const m = new Map();
-    for (const r of rows) { const a = qid(r.a); const label = cleanLabel(r.al); if (goodLabel(label)) m.set(a, { id: a, label, sl: +r.asl }); }
+    for (const r of rows) { const a = qid(r.a); const label = cleanLabel(r.al); if (goodLabel(label) && !(fam.release && BAD_RELEASE.test(label))) m.set(a, { id: a, label, sl: +r.asl }); }
     const answers = finishQuestion(fam, [...m.values()]);
     if (!answers) return;
     for (const a of answers) noteEntity(a.id, a.label, a.sl, fam.human);
