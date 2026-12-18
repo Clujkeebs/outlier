@@ -296,11 +296,16 @@ async function loadDataset(name, { where, dateProp, splits, props }) {
 const metaCache = new Map();
 async function fetchMeta(ids) {
   const need = [...new Set(ids)].filter((i) => i && !metaCache.has(i));
-  await Promise.all(chunks(need, 400).map(async (group) => {
-    let rows;
-    try { rows = await sparql(`SELECT ?v ?sl ?l WHERE { VALUES ?v { ${values(group)} } ?v wikibase:sitelinks ?sl . OPTIONAL { ?v rdfs:label ?l . FILTER(LANG(?l) = "en") } }`); } catch (e) { console.warn(`  meta: ${e.message.slice(0, 100)}`); return; }
-    for (const r of rows) metaCache.set(qid(r.v), { label: cleanLabel(r.l), sl: +r.sl });
-  }));
+  const run = async (group) => {
+    try {
+      const rows = await sparql(`SELECT ?v ?sl ?l WHERE { VALUES ?v { ${values(group)} } ?v wikibase:sitelinks ?sl . OPTIONAL { ?v rdfs:label ?l . FILTER(LANG(?l) = "en") } }`);
+      for (const r of rows) metaCache.set(qid(r.v), { label: cleanLabel(r.l), sl: +r.sl });
+    } catch (e) {
+      if (group.length <= 25) { console.warn(`  meta: ${e.message.slice(0, 100)}`); return; }
+      for (const h of chunks(group, Math.ceil(group.length / 4))) await run(h);
+    }
+  };
+  await Promise.all(chunks(need, 200).map(run));
   return metaCache;
 }
 // ids whose P31 is one of `types`
@@ -337,9 +342,9 @@ async function regions() {
 async function regionOf(placeIds) {
   const reg = await regions();
   const out = new Map();
-  await Promise.all(chunks([...new Set(placeIds)], 300).map(async (group) => {
+  await Promise.all(chunks([...new Set(placeIds)], 150).map(async (group) => {
     let rows;
-    try { rows = await sparql(`SELECT DISTINCT ?b ?r WHERE { VALUES ?b { ${values(group)} } ?b wdt:P131+ ?r . }`); } catch (e) { console.warn(`  regionOf: ${e.message.slice(0, 100)}`); return; }
+    try { rows = await sparql(`SELECT DISTINCT ?b ?r WHERE { VALUES ?b { ${values(group)} } ?b wdt:P131/wdt:P131?/wdt:P131? ?r . }`); } catch (e) { console.warn(`  regionOf: ${e.message.slice(0, 100)}`); return; }
     for (const r of rows) {
       const b = qid(r.b); const g = qid(r.r);
       if (!reg.has(g)) continue;
@@ -701,11 +706,6 @@ const SUBJECT_FAMILIES = [
     edge: `?a wdt:P50 ?s . ${isType('a', BOOK)}`, minA: 2, famous: 15,
   },
   {
-    key: 'author-adaptations', category: 'movies', prompt: (s) => `Name a movie or TV show based on a book by ${s}`,
-    subjects: `SELECT ?s ?sl ?label WHERE { ?s wdt:P106 ?o . VALUES ?o { wd:Q36180 wd:Q6625963 wd:Q4853732 wd:Q214917 } ?s wikibase:sitelinks ?sl . FILTER(?sl >= 50) ${enLabel('s', 'label')} }`,
-    edge: `?a wdt:P144 ?b . ?b wdt:P50 ?s . ?a wdt:P31 ?at . VALUES ?at { ${FILM} ${TV} }`, minA: 5, famous: 25,
-  },
-  {
     key: 'work-characters', category: 'culture', prompt: (s) => `Name a character from ${s}`,
     subjects: `SELECT ?s ?sl ?label WHERE { { ?x wdt:P1441 ?s } UNION { ?x wdt:P1080 ?s } ?s wikibase:sitelinks ?sl . FILTER(?sl >= 15) ${enLabel('s', 'label')} } GROUP BY ?s ?sl ?label HAVING(COUNT(DISTINCT ?x) >= 8)`,
     edge: '{ ?a wdt:P1441 ?s } UNION { ?a wdt:P1080 ?s } FILTER NOT EXISTS { ?a wdt:P31 wd:Q5 }', minA: 1, famous: 8,
@@ -731,21 +731,36 @@ const SUBJECT_FAMILIES = [
     edge: '{ ?a wdt:P30 ?s } UNION { ?a wdt:P361 ?s } ?a wdt:P31 wd:Q6256 .', minA: 50, famous: 200,
   },
   {
-    key: 'region-cities', category: 'places', prompt: (s) => `Name a city in ${s}`,
-    subjects: `SELECT ?s ?sl ?label WHERE { VALUES ?c { ${REGION_COUNTRIES} } ?c wdt:P150 ?s . ?s wikibase:sitelinks ?sl . FILTER(?sl >= 40) ${enLabel('s', 'label')} }`,
-    edge: `?a wdt:P131+ ?s . ?a wdt:P31 ?at . VALUES ?at { ${CITY} wd:Q62049 } ?a wdt:P1082 ?pop . FILTER(?pop >= 10000)`, minA: 15, famous: 60, batch: 10,
-  },
-  {
-    key: 'state-colleges', category: 'places', prompt: (s) => `Name a college in ${s}`,
-    subjects: `SELECT ?s ?sl ?label WHERE { wd:Q30 wdt:P150 ?s . ?s wdt:P31 wd:Q35657 . ?s wikibase:sitelinks ?sl . ${enLabel('s', 'label')} }`,
-    edge: '?a wdt:P131+ ?s . ?a wdt:P31 ?at . VALUES ?at { wd:Q3918 wd:Q902104 wd:Q875538 wd:Q15936437 wd:Q189004 }', minA: 8, famous: 25, batch: 10,
-  },
-  {
     key: 'city-landmarks', category: 'places', prompt: (s) => `Name a landmark in ${s}`,
     subjects: `SELECT ?s ?sl ?label WHERE { ?s wdt:P31 ?t . VALUES ?t { wd:Q515 wd:Q1549591 wd:Q5119 wd:Q1637706 wd:Q200250 wd:Q1093829 } ?s wikibase:sitelinks ?sl . FILTER(?sl >= 80) ${enLabel('s', 'label')} }`,
     edge: `?a wdt:P131 ?s . ?a wdt:P31 ?at . VALUES ?at { ${LANDMARK} }`, minA: 8, famous: 30, batch: 30,
   },
 ];
+
+// Cities and colleges grouped by state / province: one query for the places, then their region.
+async function regionFamilies() {
+  if (!wantsAny(/^(region-cities|state-colleges)/)) return;
+  const reg = await regions();
+  const run = async (key, category, prompt, query, opts) => {
+    if (!wanted(key)) return;
+    addFamily(key, category, prompt);
+    let rows;
+    try { rows = await sparql(query); } catch (e) { console.warn(`FAMILY ${key} failed: ${e.message.slice(0, 160)}`); return; }
+    const places = new Map();
+    for (const r of rows) { const label = cleanLabel(r.al); if (goodLabel(label)) places.set(qid(r.a), { id: qid(r.a), label, sl: +r.asl }); }
+    const inRegion = await regionOf([...places.keys()]);
+    const groups = new Map();
+    for (const [id, a] of places) for (const g of inRegion.get(id) || []) if (g !== id) pushGroup(groups, g, a);
+    addGrouped(key, groups, reg, opts);
+    console.log(`${key}: ${famCounts[key] || 0} questions`);
+  };
+  await run('region-cities', 'places', (s) => `Name a city in ${s}`,
+    `SELECT DISTINCT ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { ${CITY} wd:Q62049 } ?a wdt:P1082 ?pop . FILTER(?pop >= 10000) ?a wikibase:sitelinks ?asl . FILTER(?asl >= 10) ${enLabel('a', 'al')} }`,
+    { minSubject: 40, famous: 60 });
+  await run('state-colleges', 'places', (s) => `Name a college in ${s}`,
+    `SELECT DISTINCT ?a ?asl ?al WHERE { ?a wdt:P31 ?at . VALUES ?at { wd:Q3918 wd:Q902104 wd:Q875538 wd:Q15936437 wd:Q189004 } ?a wdt:P17 wd:Q30 . ?a wikibase:sitelinks ?asl . FILTER(?asl >= 3) ${enLabel('a', 'al')} }`,
+    { famous: 25, subjectOk: (s, id) => true });
+}
 
 // Grouped families from one query each: answers carry their country as ?s.
 const GROUPED_FAMILIES = [
@@ -776,13 +791,15 @@ async function runSubjectFamily(fam) {
   const run = async (group) => {
     const q = `SELECT DISTINCT ?s ?a ?asl ?al WHERE { VALUES ?s { ${values(group.map((s) => s.id))} } ${fam.edge} ?a wikibase:sitelinks ?asl . FILTER(?asl >= ${fam.minA}) ${enLabel('a', 'al')} }`;
     try { return await sparql(q); } catch (e) {
-      if (group.length === 1) { console.warn(`  ${fam.key} skip ${group[0].label}: ${e.message.slice(0, 80)}`); return []; }
+      if (group.length === 1 || Date.now() > deadline) { console.warn(`  ${fam.key} skip ${group[0].label}: ${e.message.slice(0, 80)}`); return []; }
       const out = [];
       for (const h of chunks(group, Math.ceil(group.length / 4))) out.push(...await run(h));
       return out;
     }
   };
+  const deadline = Date.now() + (fam.budget || 900) * 1000;
   await Promise.all(chunks(subjects, batch).map(async (group) => {
+    if (Date.now() > deadline) return;
     for (const r of await run(group)) {
       const s = qid(r.s); const a = qid(r.a); const label = cleanLabel(r.al);
       if (s === a || !goodLabel(label) || (fam.bad && fam.bad.test(label))) continue;
@@ -877,6 +894,7 @@ async function main() {
   await games();
   await music();
   for (const f of SUBJECT_FAMILIES) await runSubjectFamily(f);
+  await regionFamilies();
   for (const f of GROUPED_FAMILIES) await runGroupedFamily(f);
   for (const f of YEAR_FAMILIES) await runYearFamily(f);
 

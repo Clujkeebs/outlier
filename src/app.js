@@ -14,7 +14,7 @@ import { UNLOCKS, SHIPS, levelFor, xpForLevel, recordGame, refreshUnlocks, curre
 import { CRATE_ITEMS, RARITY, CRATE_COST, POWERUPS, rollCrate, todaysQuests, questDef, advanceQuests, discover, codexProgress, stardustFor, itemName } from './economy.js';
 import { SECTORS, MISSIONS_PER_SECTOR, MISSION_ROUNDS, TOTAL_MISSIONS, mission, starsFor, isUnlocked, totalStars } from './campaign.js';
 import { VERSION, autoUpdate, updateCommand } from './update.js';
-import { serverUrl, submitDaily, fetchDaily, judgeAnswer, fetchFresh } from './world.js';
+import { serverUrl, submitDaily, fetchDaily, judgeAnswer, fetchFresh, fetchRarity, postPlay } from './world.js';
 import { Scene, crateFrame } from './scene.js';
 import { createRoom, connect, lanAddresses, DEFAULT_PORT } from './net.js';
 import * as ui from './ui.js';
@@ -50,9 +50,9 @@ function freshSeed(kind = 'cats', count = ROUNDS) {
   return best;
 }
 // Swap a few rounds for brand-new AI-made questions (never repeats: the server skips what you've seen).
-async function mixFresh(prompts, n = 3) {
+async function mixFresh(prompts, n = 3, theme = '') {
   const fresh = [];
-  for (const q of await fetchFresh(S, n)) {
+  for (const q of await fetchFresh(S, n, theme)) {
     try { const p = parseEntry([q.category, q.prompt, q.spec], `ai:${q.id}`); p.id = `ai:${q.id}`; p.base = null; p.fresh = q.id; fresh.push(p); } catch {}
   }
   if (!fresh.length) return prompts;
@@ -253,6 +253,7 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
   const tiers = []; const answers = []; const times = []; const fresh = [];
   let score = 0;
   let wildUsed = false;
+  const learnedTiers = await fetchRarity(prompts.map((p) => p.prompt));
   for (let i = 0; i < prompts.length; i++) {
     const prompt = prompts[i];
     const combo = comboCount(tiers);
@@ -306,6 +307,12 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
       } : null,
     });
     if (res.quit) return null;
+    // real-player rarity beats the built-in guess once a question has enough plays
+    const L = learnedTiers[prompt.prompt];
+    const key = res.result ? normalize(res.result.display) : null;
+    if (res.result && L && L.tiers[key] != null && rule !== 'elite') res.result.tier = L.tiers[key];
+    else if (res.result && L && L.n >= 40 && L.tiers[key] == null) res.result.tier = Math.max(res.result.tier, 4); // nobody has said it yet
+    const playP = res.result ? postPlay(prompt.prompt, key) : null;
     let tier = res.result ? res.result.tier : -1;
     tiers.push(tier);
     answers.push(res.result ? res.result.display : null);
@@ -318,8 +325,10 @@ async function playRounds({ label, prompts, seconds = ROUND_SECONDS, powerups = 
     score += pts.total;
     const top = frame(['', gradient('OUTLIER', PALETTES.title) + dim('  ·  ') + second(label) + dim(`  ·  round ${i + 1}/${prompts.length}`), dim(cut(prompt.prompt, W())), '']);
     await launch(tier, top, pts.total);
+    const play = playP ? await playP : null;
+    const realLine = play && play.n >= 5 ? [frame([rgb([120, 220, 255]) + `   👥 ${play.pct}% of ${play.n} players said this` + R + (L ? dim('  ·  rarity set by real players') : dim('  ·  rarity is learning from every game'))])[0]] : [];
     const last = i === prompts.length - 1;
-    await ui.autoNext((secs) => [...top, ...answerBoard(prompt, tier, answers[i]), ...revealLines(prompt, tier, answers[i], pts, isNew, typed, last ? `results in ${secs}s` : `next question in ${secs}s`)], tier >= 4 ? 5000 : 4000);
+    await ui.autoNext((secs) => [...top, ...answerBoard(prompt, tier, answers[i]), ...realLine, ...revealLines(prompt, tier, answers[i], pts, isNew, typed, last ? `results in ${secs}s` : `next question in ${secs}s`)], tier >= 4 ? 5000 : 4000);
     if (rule === 'sudden' && tier < 0) { prompts = prompts.slice(0, i + 1); break; }
   }
   return { tiers, answers, times, fresh, score, prompts };
@@ -524,6 +533,18 @@ async function unlimited(seedIn = null, challenge = null) {
   await results({ label, run, mode: challenge ? 'challenge' : 'unlimited', seed: run.prompts.some((p) => p.fresh) ? null : seed, extraLines, recordOpts: { won } });
 }
 
+
+// ---------------------------------------------------------------- sports
+// Sports only: hand-written sports questions plus fresh AI-made ones (NBA, NFL, soccer, F1, UFC...).
+async function sportsMode() {
+  const recent = new Set(S.recent || []);
+  const pool = PROMPTS.filter((p) => p.category === 'sports');
+  const shuffled = pool.map((p) => [Math.random() + (recent.has(p.base) ? 1 : 0), p]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  const prompts = await mixFresh(shuffled.slice(0, ROUNDS), 4, 'sports');
+  const run = await playRounds({ label: '🏆 Sports', prompts, powerups: true });
+  if (!run) return;
+  await results({ label: 'Sports', run, mode: 'sports', seed: null });
+}
 
 // ---------------------------------------------------------------- rapid fire
 // One category, 45 seconds, name as many as you can. Every answer scores its rarity.
@@ -1196,7 +1217,7 @@ export async function main(argv) {
   ui.clear();
   await ensureName(nameArg);
 
-  const direct = { world: worldBoard, rapid: rapidFire, survival, wordlab: wordLab, daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
+  const direct = { sports: sportsMode, world: worldBoard, rapid: rapidFire, survival, wordlab: wordLab, daily, play: () => unlimited(), unlimited: () => unlimited(), campaign, party, host: hostRoom, join: () => joinRoom(args[1]), challenge: () => challengeMenu(args[1]), hangar, stats, crates, quests: questsScreen, codex };
   if (direct[cmd]) await direct[cmd]();
 
   let start = 0;
@@ -1209,6 +1230,7 @@ export async function main(argv) {
       ...(serverUrl() ? [{ label: 'World board', hint: 'today\'s leaderboard and what everyone said', value: worldBoard }] : []),
       { label: 'Campaign', hint: `★ ${totalStars(S)}/${TOTAL_MISSIONS * 3} · ${TOTAL_MISSIONS} missions, 6 sectors`, value: campaign },
       { label: 'Unlimited', hint: 'endless launches · power-ups on', value: () => unlimited() },
+      { label: 'Sports', hint: 'NBA, NFL, soccer, F1, UFC… new AI questions every game', value: sportsMode },
       { label: 'Rapid Fire', hint: `45s, one category, name everything · best ${S.rapidBest || 0}`, value: rapidFire },
       { label: 'Survival', hint: `endless, 3 lives, clock shrinks · best ${S.survivalBest || 0} rounds`, value: survival },
       { label: 'Word Lab', hint: 'optional spelling puzzles · 109k of them', value: wordLab },
@@ -1247,6 +1269,7 @@ function printHelp() {
   outlier challenge <code> play a friend's exact prompts and try to beat them
   outlier crates           open supply crates
   outlier quests           today's quests
+  outlier sports           sports-only game
   outlier hangar           ships, trails, themes and titles
   outlier codex            every answer you've discovered
   outlier stats            your flight log

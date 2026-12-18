@@ -44,12 +44,32 @@ export async function judgeAnswer(prompt, answer) {
 }
 
 // Fresh AI-made questions from the server's growing pool, skipping ones this player has seen.
-export async function fetchFresh(save, n = 3) {
+export async function fetchFresh(save, n = 3, theme = '') {
   const base = serverUrl();
   if (!base) return [];
   try {
     const skip = (save.aiSeen || []).slice(-1500).join(',');
-    const res = await fetch(`${base}/api/fresh?n=${n}&skip=${encodeURIComponent(skip)}`, { signal: AbortSignal.timeout(2500) });
+    const res = await fetch(`${base}/api/fresh?n=${n}${theme ? '&theme=' + theme : ''}&skip=${encodeURIComponent(skip)}`, { signal: AbortSignal.timeout(2500) });
     return res.ok ? (await res.json()).questions || [] : [];
   } catch { return []; }
+}
+
+// Learned rarity for these prompts (only ones with enough real plays). { [prompt]: { n, tiers } }
+export async function fetchRarity(prompts) {
+  const base = serverUrl();
+  if (!base) return {};
+  try {
+    const q = prompts.map((p) => 'p=' + encodeURIComponent(p)).join('&');
+    const res = await fetch(`${base}/api/rarity?${q}`, { signal: AbortSignal.timeout(2000) });
+    return res.ok ? await res.json() : {};
+  } catch { return {}; }
+}
+// Count one accepted answer. Returns { n, said, pct, tier } or null.
+export async function postPlay(prompt, answer) {
+  const base = serverUrl();
+  if (!base) return null;
+  try {
+    const res = await fetch(`${base}/api/play`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(2500), body: JSON.stringify({ prompt, answer }) });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }
 }

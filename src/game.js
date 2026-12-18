@@ -1,5 +1,6 @@
 import { BANK2 } from './bank2.js';
 import { BANK3 } from './bank3.js';
+import { BANK4 } from './bank4.js';
 import { BANK } from './bank.js';
 
 export const ROUNDS = 7;
@@ -87,7 +88,7 @@ export function indexFor(prompt) {
 const RETIRED = new Set(['Name a Unix command', 'Name a git command', 'Name a programming language', 'Name a Shakespeare play', 'Name a constellation', 'Name a moon in our solar system', 'Name a word that rhymes with "cat"',
   // covered by the pop culture bank
   'Name a toy', 'Name a music genre', 'Name a famous landmark', 'Name a candy']);
-export const PROMPTS = [...BANK, ...BANK2, ...BANK3].filter((e) => !RETIRED.has(e[1])).map(parseEntry);
+export const PROMPTS = [...BANK, ...BANK2, ...BANK3, ...BANK4].filter((e) => !RETIRED.has(e[1])).map(parseEntry);
 
 // Sound-alike key: catches spelling mistakes that edit distance alone misses
 // ("nite" ~ "night", "foto" ~ "photo", "brocolli" ~ "broccoli").

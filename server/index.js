@@ -31,7 +31,7 @@ function dateOk(date) {
 
 const hits = new Map();
 setInterval(() => hits.clear(), 60000).unref();
-const limited = (ip) => { const n = (hits.get(ip) || 0) + 1; hits.set(ip, n); return n > 40; };
+const limited = (ip) => { const n = (hits.get(ip) || 0) + 1; hits.set(ip, n); return n > 150; };
 
 function board(day, id) {
   const all = Object.values(day.players).sort((a, b) => b.score - a.score || a.at - b.at);
@@ -59,6 +59,22 @@ function board(day, id) {
 // check (so real but obscure things pass), then a small free model decides fit and rarity.
 // Verdicts are cached forever, so each (question, answer) pair costs one model call total.
 const GROQ = process.env.GROQ_API_KEY;
+// Free-tier requests-per-minute budget per model. Background work (question factory, sweeps)
+// may only use half, so live answer checks from players always have room.
+const RPM = { 'openai/gpt-oss-120b': 10, 'openai/gpt-oss-20b': 30, 'qwen/qwen3.8-27b': 30 };
+const calls = new Map();
+let cooldownUntil = 0;
+function budget(model, background) {
+  const now = Date.now();
+  const list = (calls.get(model) || []).filter((t) => now - t < 60000);
+  calls.set(model, list);
+  if (background && now < cooldownUntil) return false;
+  const cap = RPM[model] || 10;
+  if (list.length >= (background ? Math.floor(cap / 2) : cap)) return false;
+  list.push(now);
+  return true;
+}
+function hit429(background) { if (!background) cooldownUntil = Date.now() + 60000; }
 const MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
 const JUDGE_FILE = path.join(DATA_DIR, 'judge.json');
 let verdicts = {};
@@ -86,12 +102,13 @@ const APPEAL_SYS = `A party game judge rejected a player's answer. You hear the 
 Reply ONLY with JSON: {"verdict":"yes"|"no","rarity":0-5,"name":"correctly spelled answer","why":"max 6 words"}`;
 
 async function askModel(model, user, sys = JUDGE_SYS) {
+  if (!budget(model, false)) throw new Error('budget');
   const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST', signal: AbortSignal.timeout(6000),
     headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model, temperature: 0, max_tokens: 600, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] }),
   });
-  if (!r.ok) throw new Error(`model ${r.status}`);
+  if (!r.ok) { if (r.status === 429) hit429(false); throw new Error(`model ${r.status}`); }
   const j = await r.json();
   return JSON.parse(j.choices[0].message.content);
 }
@@ -136,9 +153,12 @@ let aiq = [];
 try { aiq = JSON.parse(fs.readFileSync(AIQ_FILE, 'utf8')); } catch {}
 const aiqKeys = new Set(aiq.map((q) => q.prompt.toLowerCase()));
 const THEMES = ['TikTok and internet culture', 'memes', 'video games', 'Nintendo', 'Pokémon', 'Marvel and DC', 'Star Wars', 'Disney and Pixar', 'anime', 'cartoons', 'Netflix shows', 'reality TV', 'sitcoms', '2000s nostalgia', '90s nostalgia', 'rappers and hip hop', 'pop stars', 'rock bands', 'K-pop', 'country music', 'movies', 'horror movies', 'NBA', 'NFL', 'soccer', 'MLB', 'Olympics', 'WWE', 'fast food', 'snacks and candy', 'drinks and soda', 'breakfast', 'desserts', 'cooking and kitchen', 'grocery store', 'cars and car brands', 'fashion and clothing brands', 'sneakers', 'makeup and beauty', 'tech and gadgets', 'apps and websites', 'YouTubers and streamers', 'celebrities', 'school life', 'jobs', 'household items', 'holidays', 'Christmas', 'Halloween', 'sports equipment', 'board games and toys', 'animals', 'pets', 'ocean life', 'bugs', 'dinosaurs', 'space', 'weather', 'body and health', 'US states and cities', 'countries', 'landmarks and travel', 'languages', 'history', 'mythology', 'superpowers and fantasy', 'Harry Potter', 'Minecraft', 'Fortnite', 'Roblox', 'emoji', 'slang', 'things that are a color', 'things at a party', 'things in a backpack', 'things at the beach', 'things in a bathroom', 'gym and fitness', 'music instruments', 'dance', 'art', 'books', 'money and shopping'];
+const SPORTS = ['NBA', 'NFL', 'soccer and the Premier League', 'MLB', 'NHL', 'college football', 'March Madness and college basketball', 'tennis', 'golf', 'Formula 1 and NASCAR', 'UFC and boxing', 'WWE', 'Olympics', 'World Cup', 'sports video games like 2K FIFA and Madden', 'sports equipment', 'sports teams and mascots', 'famous athletes', 'sports nicknames and slang', 'skateboarding and extreme sports', 'sneakers and athlete shoes', 'sports moments and records'];
+const SPORT_SET = new Set(SPORTS);
+THEMES.push(...SPORTS.filter((t) => !THEMES.includes(t)));
 const GEN_SYS = `You write questions for a party game. Each question is "Name a ___" (or "Name something ___") that anyone aged 13-30 could answer, with MANY valid answers. Players score more for rarer valid answers.
 For each question give the answers split into exactly 6 tiers by how many players would say them: tier 1 the 3-6 most obvious answers, tier 2 next 5-8, tier 3 next 6-10, tier 4 next 8-12, tier 5 next 8-15 rare-but-recognisable answers, tier 6 deep cuts (8-20). Only real, verifiable answers. 45+ answers per question. Short answers (1-4 words), no commas inside an answer; give alternate spellings or nicknames with "|" (e.g. "lebron james|lebron").
-Avoid questions that need spelling or letter tricks. Mainstream, fun, varied.
+Avoid questions that need spelling or letter tricks, and avoid specialist trivia most people can't answer (e.g. Olympic mascots, obscure records). Mainstream, fun, varied: the tier 1 answers must be things almost everyone knows.
 Reply ONLY with JSON: {"questions":[{"category":"one word theme","prompt":"Name a ...","tiers":[["a","b"],["..."],["..."],["..."],["..."],["..."]]}]}`;
 const tidy = (a) => String(a).toLowerCase().replace(/[,/]/g, ' ').replace(/[^\w '&.|-]/g, '').replace(/\s+/g, ' ').trim();
 // For questions about named things (movies, songs, players...), drop rarer answers with no
@@ -162,21 +182,58 @@ async function wikiExists(names) {
   }
   return found;
 }
+// Quality gate: a second model scores each question; only easy-to-answer, fun ones are kept.
+const GATE_SYS = `Rate party-game questions. For each, score 1-10: could a typical 16-25 year old name 3 valid answers within 10 seconds, and is it fun? 10 = "Name an NBA team", 2 = "Name an Olympic mascot" or anything needing specialist knowledge, oddly specific wording or unclear answers. Reply ONLY JSON: {"scores":[n,...]} in the same order.`;
+async function gate(prompts) {
+  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
+    if (!budget(model, true)) continue;
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST', signal: AbortSignal.timeout(30000),
+        headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model, temperature: 0, max_tokens: 1500, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GATE_SYS }, { role: 'user', content: prompts.map((p, i) => `${i + 1}. ${p}`).join('\n') }] }),
+      });
+      if (!r.ok) continue;
+      const sc = JSON.parse((await r.json()).choices[0].message.content).scores;
+      if (Array.isArray(sc) && sc.length === prompts.length) return sc.map(Number);
+    } catch {}
+  }
+  return null;
+}
+// Re-check questions made before the gate existed, a few at a time.
+async function sweep() {
+  const todo = aiq.filter((q) => q.score == null).slice(0, 12);
+  if (!todo.length) return;
+  const sc = await gate(todo.map((q) => q.prompt));
+  if (!sc) return;
+  todo.forEach((q, i) => { q.score = sc[i]; });
+  const before = aiq.length;
+  aiq = aiq.filter((q) => q.score == null || q.score >= 7);
+  if (aiq.length !== before || todo.length) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
+}
+if (GROQ && !process.env.NO_FACTORY) setInterval(sweep, 15000).unref();
+
+let genTurn = 0;
 async function generateBatch() {
   if (!GROQ || aiq.length >= 20000) return;
-  const theme = THEMES[Math.floor(Math.random() * THEMES.length)];
+  const sportsCount = aiq.filter((q) => q.sport).length;
+  const pool = sportsCount < 400 && Math.random() < 0.5 ? SPORTS : THEMES;
+  const theme = pool[Math.floor(Math.random() * pool.length)];
   const avoid = aiq.filter((q) => q.theme === theme).map((q) => q.prompt).slice(-40);
   const user = `Theme: ${theme}. Write 4 new questions.${avoid.length ? ' Do not repeat these:\n' + avoid.join('\n') : ''}`;
-  for (const model of ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']) {
+  genTurn++;
+  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'] : ['openai/gpt-oss-20b', 'openai/gpt-oss-120b']) {
+    if (!budget(model, true)) continue;
     try {
       const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST', signal: AbortSignal.timeout(60000),
         headers: { authorization: `Bearer ${GROQ}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model, temperature: 0.9, max_tokens: 8000, reasoning_effort: 'low', response_format: { type: 'json_object' }, messages: [{ role: 'system', content: GEN_SYS }, { role: 'user', content: user }] }),
       });
-      if (!r.ok) continue;
+      if (!r.ok) { console.log('gen', model, r.status, (await r.text()).slice(0, 160)); continue; }
       const out = JSON.parse((await r.json()).choices[0].message.content);
       let added = 0;
+      const cands = [];
       for (const q of out.questions || []) {
         const prompt = String(q.prompt || '').trim().replace(/\?$/, '');
         if (!/^name /i.test(prompt) || prompt.length > 90 || aiqKeys.has(prompt.toLowerCase())) continue;
@@ -189,16 +246,37 @@ async function generateBatch() {
           for (const k of [3, 4, 5]) tiers[k] = tiers[k].filter((a) => ok.has(a));
         }
         if (tiers.some((t) => t.length < 2) || tiers.flat().length < 30) continue;
-        aiq.push({ id: `ai${aiq.length}`, theme, category: tidy(q.category || theme).split(' ')[0] || 'misc', prompt, spec: tiers.map((t) => t.join(', ')).join(' / '), at: Date.now() });
-        aiqKeys.add(prompt.toLowerCase()); added++;
+        cands.push({ id: `ai${Date.now().toString(36)}${added}`, theme, sport: SPORT_SET.has(theme), category: tidy(q.category || theme).split(' ')[0] || 'misc', prompt, spec: tiers.map((t) => t.join(', ')).join(' / '), at: Date.now() });
+        added++;
       }
+      const sc = cands.length ? await gate(cands.map((c) => c.prompt)) : null;
+      added = 0;
+      cands.forEach((c, i) => { if (sc && sc[i] >= 7) { c.score = sc[i]; aiq.push(c); aiqKeys.add(c.prompt.toLowerCase()); added++; } });
       if (added) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
       return added;
-    } catch {}
+    } catch (e) { console.log('gen error', model, e.message); }
   }
 }
-if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 30000).unref(); }
+if (GROQ && !process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 20000).unref(); }
 export { generateBatch };
+
+// ---------------------------------------------------------------- real-player rarity
+// Every accepted answer from every mode is counted. Once a question has enough plays, tiers
+// come from what real players actually say, not from a guess.
+const PLAYS_FILE = path.join(DATA_DIR, 'plays.json');
+let plays = {};
+try { plays = JSON.parse(fs.readFileSync(PLAYS_FILE, 'utf8')); } catch {}
+let playsDirty = false;
+setInterval(() => { if (playsDirty) { playsDirty = false; fs.writeFile(PLAYS_FILE, JSON.stringify(plays), () => {}); } }, 10000).unref();
+const LEARN_MIN = 15;
+const shareTier = (f) => (f >= 0.2 ? 0 : f >= 0.1 ? 1 : f >= 0.05 ? 2 : f >= 0.02 ? 3 : f >= 0.008 ? 4 : 5);
+function learned(prompt) {
+  const e = plays[prompt.toLowerCase()];
+  if (!e || e.n < LEARN_MIN) return null;
+  const tiers = {};
+  for (const [a, c] of Object.entries(e.a)) tiers[a] = shareTier(c / e.n);
+  return { n: e.n, tiers };
+}
 
 const clean = (s, n) => String(s ?? '').toLowerCase().replace(/[^\w '&.-]/g, '').trim().slice(0, n);
 
@@ -210,6 +288,9 @@ function send(res, code, body) {
 const server = http.createServer((req, res) => {
   const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const url = new URL(req.url, 'http://x');
+  // Short install links: no npm or Node needed, the installer brings its own.
+  if (url.pathname === '/install' || url.pathname === '/install.sh') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.sh' }); return res.end(); }
+  if (url.pathname === '/win' || url.pathname === '/install.ps1') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1' }); return res.end(); }
   if (url.pathname === '/' || url.pathname === '/health') return send(res, 200, { ok: true, game: 'outlier' });
   if (limited(ip)) return send(res, 429, { error: 'slow down' });
   const m = url.pathname.match(/^\/api\/daily\/(\d{4}-\d{2}-\d{2})$/);
@@ -217,13 +298,35 @@ const server = http.createServer((req, res) => {
     if (!isDate(m[1])) return send(res, 400, { error: 'bad date' });
     return send(res, 200, board(load(m[1]), clean(url.searchParams.get('id'), 40)));
   }
+  if (url.pathname === '/api/rarity' && req.method === 'GET') {
+    const out = {};
+    for (const p of url.searchParams.getAll('p').slice(0, 10)) { const l = learned(p); if (l) out[p] = l; }
+    return send(res, 200, out);
+  }
+  if (url.pathname === '/api/play' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 1000) req.destroy(); });
+    req.on('end', () => {
+      let d;
+      try { d = JSON.parse(body); } catch { return send(res, 400, { error: 'bad json' }); }
+      const prompt = String(d.prompt ?? '').slice(0, 120).trim().toLowerCase();
+      const answer = clean(d.answer, 40);
+      if (!prompt || !answer) return send(res, 400, { error: 'bad entry' });
+      const e = (plays[prompt] ||= { n: 0, a: {} });
+      e.n++; e.a[answer] = (e.a[answer] || 0) + 1; playsDirty = true;
+      const said = e.a[answer];
+      send(res, 200, { n: e.n, said, pct: Math.round((1000 * said) / e.n) / 10, tier: e.n >= LEARN_MIN ? shareTier(said / e.n) : null });
+    });
+    return;
+  }
   if (url.pathname === '/api/fresh' && req.method === 'GET') {
     const n = Math.max(1, Math.min(20, Number(url.searchParams.get('n')) || 7));
     const skip = new Set(String(url.searchParams.get('skip') || '').split(',').slice(0, 2000));
-    const pool = aiq.filter((q) => !skip.has(q.id));
+    const sportOnly = url.searchParams.get('theme') === 'sports';
+    const pool = aiq.filter((q) => !skip.has(q.id) && (q.score == null || q.score >= 7) && (!sportOnly || q.sport || /\b(nba|nfl|mlb|nhl|soccer|football|basketball|baseball|hockey|sport|athlete|olympic|team|player|tennis|golf|boxing|ufc|wwe|wrestl|f1|nascar)/i.test(q.prompt)));
     const pick = [];
     while (pick.length < n && pool.length) pick.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
-    return send(res, 200, { total: aiq.length, questions: pick.map(({ id, category, prompt, spec }) => ({ id, category, prompt, spec })) });
+    return send(res, 200, { total: aiq.length, sports: aiq.filter((q) => q.sport).length, questions: pick.map(({ id, category, prompt, spec }) => ({ id, category, prompt, spec })) });
   }
   if (url.pathname === '/api/judge' && req.method === 'POST') {
     let body = '';

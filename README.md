@@ -29,12 +29,12 @@ Wrong answers cost nothing, so keep guessing until the clock runs out. Land The 
 
 macOS / Linux:
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.sh | sh
+curl -fsSL outlier-world-production.up.railway.app/install | sh
 ```
 
 Windows (PowerShell):
 ```powershell
-irm https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1 | iex
+irm outlier-world-production.up.railway.app/win | iex
 ```
 
 Then type `outlier`. If Node 18+ is missing, the installer puts a private copy in `~/.outlier/node`; nothing else on your system changes.
