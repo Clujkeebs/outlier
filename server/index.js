@@ -124,10 +124,11 @@ Reply ONLY with JSON: {"verdict":"yes"|"no","rarity":0-5,"name":"correctly spell
 const KILO_URL = process.env.KILO_URL || 'https://api.kilo.ai/api/openrouter/chat/completions';
 const KILO = 'kilo:kilo-auto/free';
 const KILO_SLOW = 'kilo:nvidia/nemotron-3.5-super-vl:free';
+const KILO_GEN = 'kilo:upstage/solar-mini-4-5-free';
 const isKilo = (m) => m.startsWith('kilo:');
 const usable = (m) => isKilo(m) || !!GROQ;
 function parseJSON(text) {
-  try { return JSON.parse(text); } catch {}
+  try { const o = JSON.parse(text); if (o && typeof o === 'object') return o; } catch {}
   const t = String(text || '').replace(/```(json)?/g, '');
   const m = /\{[\s\S]*\}/.exec(t);
   if (m) { try { return JSON.parse(m[0]); } catch {} }
@@ -144,7 +145,7 @@ async function llm(model, { sys, user, temperature = 0, maxTokens = 600, timeout
   const body = { model: kilo ? model.slice(5) : model, temperature, max_tokens: kilo ? Math.max(maxTokens, 4000) : maxTokens, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] };
   if (!kilo) { body.response_format = { type: 'json_object' }; if (effort) body.reasoning_effort = effort; }
   const r = await fetch(kilo ? KILO_URL : 'https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(kilo ? timeout + 9000 : timeout),
+    method: 'POST', signal: AbortSignal.timeout(kilo ? (background ? timeout * 2.5 : timeout + 9000) : timeout),
     headers: { 'content-type': 'application/json', ...(kilo ? {} : { authorization: `Bearer ${GROQ}` }) },
     body: JSON.stringify(body),
   });
@@ -297,7 +298,7 @@ async function wikiExists(names) {
 // Quality gate: a second model scores each question; only easy-to-answer, fun ones are kept.
 const GATE_SYS = `Rate party-game questions. For each, score 1-10: could a typical 16-25 year old name 3 valid answers within 10 seconds, and is it fun? 10 = "Name an NBA team", 2 = "Name an Olympic mascot" or anything needing specialist knowledge, oddly specific wording or unclear answers. Reply ONLY JSON: {"scores":[n,...]} in the same order.`;
 async function gate(prompts) {
-  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO]) {
+  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO_SLOW, KILO]) {
     try {
       const sc = (await llm(model, { sys: GATE_SYS, user: prompts.map((p, i) => `${i + 1}. ${p}`).join('\n'), maxTokens: 1500, timeout: 30000, background: true, effort: 'low' })).scores;
       if (Array.isArray(sc) && sc.length === prompts.length) return sc.map(Number);
@@ -327,9 +328,10 @@ async function generateBatch() {
   const avoid = aiq.filter((q) => q.theme === theme).map((q) => q.prompt).slice(-40);
   const user = `Theme: ${theme}. Write 4 new questions.${avoid.length ? ' Do not repeat these:\n' + avoid.join('\n') : ''}`;
   genTurn++;
-  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', KILO_SLOW] : ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO_SLOW]) {
+  for (const model of genTurn % 2 ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', KILO_GEN, KILO] : ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', KILO_GEN, KILO]) {
     try {
-      const out = await llm(model, { sys: GEN_SYS, user, temperature: 0.9, maxTokens: 8000, timeout: 60000, background: true, effort: 'low' });
+      // free Kilo models are slow on long replies: ask them for one question at a time
+      const out = await llm(model, { sys: GEN_SYS, user: isKilo(model) ? user.replace('Write 4 new questions', 'Write 1 new question') : user, temperature: 0.9, maxTokens: isKilo(model) ? 2500 : 8000, timeout: 60000, background: true, effort: 'low' });
       let added = 0;
       const cands = [];
       for (const q of out.questions || []) {
@@ -343,16 +345,17 @@ async function generateBatch() {
           const ok = await wikiExists(rare);
           for (const k of [3, 4, 5]) tiers[k] = tiers[k].filter((a) => ok.has(a));
         }
-        if (tiers.some((t) => t.length < 2) || tiers.flat().length < 30) continue;
+        if (tiers.some((t) => t.length < 2) || tiers.flat().length < 30) { console.log('gen drop', model, prompt, tiers.map((t) => t.length).join('/')); continue; }
         cands.push({ id: `ai${Date.now().toString(36)}${added}`, theme, sport: SPORT_SET.has(theme), category: tidy(q.category || theme).split(' ')[0] || 'misc', prompt, spec: tiers.map((t) => t.join(', ')).join(' / '), at: Date.now() });
         added++;
       }
       const sc = cands.length ? await gate(cands.map((c) => c.prompt)) : null;
+      if (cands.length) console.log('gen gate', model, JSON.stringify(sc), cands.map((c) => c.prompt).join(' | '));
       added = 0;
       cands.forEach((c, i) => { if (sc && sc[i] >= 7) { c.score = sc[i]; aiq.push(c); aiqKeys.add(c.prompt.toLowerCase()); added++; } });
       if (added) fs.writeFile(AIQ_FILE, JSON.stringify(aiq), () => {});
       return added;
-    } catch (e) { console.log('gen error', model, e.message); }
+    } catch (e) { if (e.message !== 'no key') console.log('gen error', model, e.message); }
   }
 }
 if (!process.env.NO_FACTORY) { setTimeout(generateBatch, 3000); setInterval(generateBatch, 300000).unref(); }
@@ -391,7 +394,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/win' || url.pathname === '/install.ps1') { res.writeHead(302, { location: 'https://raw.githubusercontent.com/Clujkeebs/outlier/main/install.ps1' }); return res.end(); }
   if (url.pathname === '/' || url.pathname === '/health') {
     const now = Date.now();
-    const ai = Object.fromEntries([...Object.keys(RPM), KILO, KILO_SLOW].map((m) => [m, { today: (dayCalls.get(m) || []).filter((c) => now - c.t < 86400000).length, blockedMin: Math.max(0, Math.round(((blockedUntil.get(m) || 0) - now) / 60000)) }]));
+    const ai = Object.fromEntries([...Object.keys(RPM), KILO, KILO_SLOW, KILO_GEN].map((m) => [m, { today: (dayCalls.get(m) || []).filter((c) => now - c.t < 86400000).length, blockedMin: Math.max(0, Math.round(((blockedUntil.get(m) || 0) - now) / 60000)) }]));
     return send(res, 200, { ok: true, game: 'outlier', questions: aiq.length, judged: Object.keys(verdicts).length, ai });
   }
   if (limited(ip)) return send(res, 429, { error: 'slow down' });
